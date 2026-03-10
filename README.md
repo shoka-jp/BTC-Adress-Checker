@@ -1,0 +1,237 @@
+# BTC Address Smartness Analyzer
+
+ビットコインアドレスの入出金履歴とBTC価格履歴を突合し、**「上手い主体候補」かどうかを 0〜100 の Smartness Score で推定する**CLIツールです。
+
+## 機能概要
+
+- 単独アドレスのオンチェーン入出金履歴を取得（mempool.space API）
+- BTC/USD日次価格と突合（CoinGecko → Kraken フォールバック）
+- 安値圏での受取・高値圏での支出・損切り行動などを分類
+- FIFO方式でUTXOを追跡し、推定 realized gain ratio を計算
+- 行動パターンから **Smartness Score (0〜100)** を算出
+- JSON / CSV / Markdown 形式でレポート出力
+- matplotlib によるチャート画像生成（オプション）
+
+## 免責事項
+
+> 本ツールは単独アドレスのみの分析です。同一主体の全取引を表すものではなく、CEX移動後の売買内容は不明です。「別資産への乗り換え」は断定できません。実際の投資判断には使用しないでください。
+
+---
+
+## セットアップ
+
+### 必要要件
+
+- Python 3.11 以上
+- インターネット接続（mempool.space / CoinGecko API）
+
+### インストール
+
+```bash
+git clone <repository>
+cd btc-address-analyzer
+
+# 仮想環境を作成
+python -m venv .venv
+
+# Windows
+.venv\Scripts\activate
+# Mac/Linux
+source .venv/bin/activate
+
+pip install -r requirements.txt
+```
+
+### 設定
+
+```bash
+cp .env.example .env
+# .env を編集（デフォルト設定のままでも動作します）
+```
+
+---
+
+## 使い方
+
+### 基本的な実行
+
+```bash
+# 対話モードで必要項目を順番に入力
+python main.py
+
+# Markdownレポートを出力
+python main.py \
+  --address bc1q... \
+  --start 2024-01-01 \
+  --end 2026-03-01 \
+  --out ./output/report.md
+
+# JSONで出力
+python main.py \
+  --address 1A1zP1eP5QGefi2DMPTfTL5SLmv7Divf... \
+  --start 2020-01-01 \
+  --end 2021-12-31 \
+  --out ./output/result.json
+
+# CSVで出力
+python main.py \
+  --address bc1q... \
+  --start 2023-01-01 \
+  --end 2024-12-31 \
+  --out ./output/events.csv
+
+# チャートも出力（matplotlib必須）
+python main.py \
+  --address bc1q... \
+  --start 2024-01-01 \
+  --end 2026-03-01 \
+  --out ./output/report.md \
+  --chart \
+  --chart-dir ./output/charts
+```
+
+### CLI オプション一覧
+
+| オプション | 必須 | 説明 |
+|-----------|------|------|
+| `--address` / `-a` | 条件付き | 分析対象のBitcoinアドレス。未指定なら対話入力 |
+| `--start` / `-s` | 条件付き | 分析開始日（YYYY-MM-DD）。未指定なら対話入力 |
+| `--end` / `-e` | 条件付き | 分析終了日（YYYY-MM-DD）。未指定なら対話入力 |
+| `--out` / `-o` | 条件付き | 出力ファイルパス（.json/.csv/.md）。未指定なら対話入力 |
+| `--chart` | - | チャート画像を生成する |
+| `--chart-dir` | - | チャート保存ディレクトリ（デフォルト: ./output/charts） |
+
+引数を一部だけ渡した場合は、その値を使いつつ不足分だけ対話形式で聞かれます。
+
+---
+
+## 出力内容
+
+### Smartness Score
+
+```
+Smartness Score
+= 0.30 × take_profit_ratio
++ 0.20 × dip_buy_ratio
++ 0.20 × high_price_distribution_ratio
++ 0.15 × re_accumulation_ratio
++ 0.10 × holding_efficiency
+- 0.15 × stop_loss_ratio
+```
+
+| スコア | 総評 |
+|--------|------|
+| 80〜100 | 上手いタイミングで蓄積と流出を行っている可能性が高い |
+| 60〜79 | 一定の利確規律が見られる |
+| 40〜59 | 判定困難または平均的 |
+| 0〜39 | 高値掴み/安値売り傾向または分析不能 |
+
+### 行動分類ラベル
+
+| ラベル | 意味 |
+|--------|------|
+| `accumulation` | 下位25%価格帯での受取 |
+| `distribution` | 上位25%価格帯での支出 |
+| `take_profit_like` | 受取時より高い価格で支出 |
+| `stop_loss_like` | 受取時より低い価格で支出 |
+| `re_accumulation` | 支出後30日以内の受取 |
+| `neutral` | 分類不能 |
+
+### チャート
+
+| ファイル | 内容 |
+|--------|------|
+| `chart_1_price_events.png` | BTC価格推移 + 受取/支出イベント |
+| `chart_2_cumulative_btc.png` | 累積受取BTC / 累積支出BTC |
+| `chart_3_gain_ratio.png` | 支出ごとの推定 gain ratio |
+| `chart_4_score_breakdown.png` | Smartness Score の構成要素 |
+
+---
+
+## ディレクトリ構成
+
+```
+project/
+├── main.py                   # CLI エントリーポイント
+├── config.py                 # 設定（.envから読込）
+├── requirements.txt
+├── README.md
+├── .env.example
+├── models/
+│   └── domain.py             # データクラス定義
+├── data_sources/
+│   ├── address_provider.py   # mempool.space からアドレスデータ取得
+│   └── price_provider.py     # CoinGecko/Kraken から価格データ取得
+├── services/
+│   ├── analyzer.py           # メイン分析ロジック
+│   ├── scorer.py             # Smartness Score 計算
+│   ├── reporter.py           # レポート生成（JSON/CSV/MD）
+│   └── chart.py              # チャート生成
+├── utils/
+│   ├── dates.py              # 日付ユーティリティ
+│   └── math_utils.py         # 数値計算ユーティリティ
+├── tests/
+│   └── test_scorer.py        # pytest テスト
+└── output/                   # 出力ファイル格納先
+```
+
+---
+
+## テスト実行
+
+```bash
+pytest tests/ -v
+```
+
+---
+
+## 設定のカスタマイズ（.env）
+
+```env
+# 安値圏・高値圏の定義を変更
+LOW_PRICE_PERCENTILE=25.0   # 下位25%を安値圏とする
+HIGH_PRICE_PERCENTILE=75.0  # 上位75%を高値圏とする
+
+# 再蓄積判定ウィンドウ
+RE_ACCUMULATION_DAYS=30
+
+# mempool.space セルフホストを使う場合
+MEMPOOL_API_URL=https://your-mempool-instance.com/api
+
+# ログ詳細化
+LOG_LEVEL=DEBUG
+```
+
+---
+
+## 使用API
+
+| API | 用途 | 制限 |
+|-----|------|------|
+| [mempool.space](https://mempool.space/docs/api) | トランザクション・UTXO取得 | 無料・登録不要 |
+| [CoinGecko](https://www.coingecko.com/api/documentation) | BTC価格履歴（主） | 無料・登録不要（レート制限あり） |
+| [Kraken](https://docs.kraken.com/rest/) | BTC価格履歴（フォールバック） | 無料・登録不要 |
+
+---
+
+## 制限事項と注意点
+
+- **単独アドレス分析**: 同一主体が複数アドレスを使う場合、全体像は見えません
+- **UTXO対応はFIFO近似**: 実際のUTXO管理と異なる場合があります
+- **CEX入金後の挙動は不明**: 取引所に送った後の売買は追跡できません
+- **内部送金の可能性**: 支出が別の自己管理アドレスへの送金である可能性があります
+- **価格データの精度**: 日次終値を使用。取引時刻と数時間ずれる場合があります
+- **APIレート制限**: CoinGeckoの無料枠は~10-50 req/min。大量実行時は待機が発生します
+
+---
+
+## 今後の改善案
+
+1. **価格精度の向上**: 時刻ベースでの分足価格との突合（有料API利用）
+2. **ウォレットクラスタリング**: 共通入力・おつりアドレスによる関連アドレス推定（オプション）
+3. **継続的監視**: 新規トランザクション検出時の自動再分析
+4. **比較分析**: 複数アドレスのスコアを並べて比較するバッチモード
+5. **Webインターフェース**: Flask/FastAPI を使ったAPIサーバー化
+6. **インタラクティブチャート**: plotly/bokeh によるHTML形式チャート
+7. **スコアバックテスト**: 過去の価格データで閾値の最適化検証
+8. **DeFi対応**: Ordinals、Runes、BRC-20 などのメタプロトコル対応

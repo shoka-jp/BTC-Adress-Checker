@@ -18,12 +18,13 @@ export const ASSETS = {
   BNBJPY: { label: 'BNB/JPY', base: 'BNB', listed: '2017年11月' },
 };
 export const SOURCE_NOTE =
-  'Binance の日足（日本時間 午前9時区切り）。USDT 建ての終値にドル円を掛けて円建てにしています。ドル円は、2024年3月以降は Binance の円建てペアから求めた直近5日の中央値、それより前は月次平均の概算表です。そのため過去の円建て価格は実際と 1〜2% ずれることがあり、現在値だけは円建てペアの終値をそのまま表示しています。';
+  'Binance の日足（日本時間 午前9時区切り）。2024年3月下旬以降は円建てペアの終値そのものです。それより前は円建ての取引が無いので、USDT 建ての終値に月次平均のドル円（概算表）を掛けて換算しており、実際の円建て価格と 1〜3% ずれることがあります。';
 
 /**
  * 月ごとのドル円の平均（概算、2017年8月〜2024年5月）。円建ての取引が始まる前の換算に使う。
  * mempool.space の円建て履歴から逆算したドル円は外れ値が多く（2019年9月に 75 円など）、
  * 中央値で均しても急な円安局面で 1 割ほど遅れるため、表で持つ。
+ * 月の平均を使うので、厳密にはその月の後半のドル円を少し先取りしている（1 日あたり最大 0.2% のなだらかな倍率）。
  * 2023年以降の月は Binance・mempool.space の実データと 1.5% 以内で一致することを確認している。
  */
 const USDJPY_FIRST_MONTH = Date.UTC(2017, 7, 1);
@@ -60,55 +61,57 @@ const median = (values) => {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 };
 
-/** 円建てペアから求めるドル円を均す日数。取引の薄い日の値のずれ（数%）を除くため。 */
-const PAIR_FX_DAYS = 5;
-/** 表のドル円を円建てペアの水準に合わせるとき、重なりの最初の何日分を使うか。 */
-const SPLICE_DAYS = 30;
-
 /** Binance の kline（[openTime(ms), open, high, low, close, ...]）から、日の開始時刻（秒）と終値を取り出す。 */
 const klineDay = (kline) => kline[0] / 1000;
 const klineClose = (kline) => Number(kline[4]);
 
+/** 円建てペアの上場直後は値が実勢から数%ずれるので、最初のこの日数は実データを使わない。 */
+const LISTING_WARMUP_DAYS = 7;
+/** 表のドル円を円建てペアの水準に合わせるとき、ペアの何日分を使うか。 */
+const SPLICE_DAYS = 30;
+
 /**
- * USDT 建ての日足にドル円を掛けて、円建ての日足を作る。
+ * 円建ての日足を作る。
  *
- * ドル円は、円建てペアがある日は「円建て終値 ÷ USDT 建て終値」の直近 5 日の中央値、
- * それより前は fallbackUsdJpy（表）を使う。表の値は、円建てペアが始まった最初の 30 日で
- * 両者の比の中央値を取って水準を合わせるので、つなぎ目に見かけの値動きができない。
- * どの日の値も、その日までのデータだけで決まる。
+ * 円建てペアがある日は、その終値をそのまま使う（上場直後の 7 日を除く）。
+ * それより前は、USDT 建ての終値に fallbackUsdJpy（表のドル円）を掛ける。表のドル円は、
+ * ペアが使えるようになった最初の 30 日で「ペアの終値 ÷ USDT 建ての終値 ÷ 表の値」の中央値を取り、
+ * その倍率で水準を合わせる。つなぎ目の段差は残るが 1% 程度に収まる。
  *
  * @param {Array[]} usdtKlines Binance の klines
  * @param {Array[]} jpyKlines  同上（円建て）
  * @param {(ts: number) => number} fallbackUsdJpy 円建てペアが無い時期のドル円
- * @returns {{days: number[], closes: number[], volumes: number[], lastPrice: number|null}}
- *   days は各日の 0 時（UNIX 秒）、volumes は USDT 建ての売買代金、lastPrice は円建てペアの最新の終値。
- *   最後の日は途中経過
+ * @returns {{days: number[], closes: number[], volumes: number[], converted: boolean}}
+ *   days は各日の 0 時（UNIX 秒）、volumes は USDT 建ての売買代金。最後の日は途中経過。
+ *   converted は、最新の日に円建ての足が無く USDT 建てから換算したかどうか
  */
 export function mergeToJpy(usdtKlines, jpyKlines, fallbackUsdJpy) {
-  const jpyClose = new Map(jpyKlines.map((k) => [klineDay(k), klineClose(k)]));
+  const usable = jpyKlines.slice(LISTING_WARMUP_DAYS);
+  const jpyClose = new Map(usable.map((k) => [klineDay(k), klineClose(k)]));
   const rows = usdtKlines.map((kline) => {
     const day = klineDay(kline);
-    const usdt = klineClose(kline);
-    const jpy = jpyClose.get(day);
-    return { day, usdt, volume: Number(kline[7]), pairFx: jpy && usdt ? jpy / usdt : null };
+    return { day, usdt: klineClose(kline), jpy: jpyClose.get(day) ?? null, volume: Number(kline[7]) };
   });
 
-  const overlap = rows.filter((row) => row.pairFx != null).slice(0, SPLICE_DAYS);
-  const scale = overlap.length ? median(overlap.map((row) => row.pairFx / fallbackUsdJpy(row.day + DAY))) : 1;
+  const overlap = rows.filter((row) => row.jpy != null && row.usdt > 0).slice(0, SPLICE_DAYS);
+  const scale = overlap.length ? median(overlap.map((row) => row.jpy / row.usdt / fallbackUsdJpy(row.day + DAY))) : 1;
 
-  const recent = []; // 直近の pairFx（新しいものが後ろ）
-  let pairFx = null;
+  let pairFx = null; // 直近の「円建て終値 ÷ USDT 建て終値」
   const closes = rows.map((row) => {
-    if (row.pairFx != null) {
-      recent.push(row.pairFx);
-      if (recent.length > PAIR_FX_DAYS) recent.shift();
-      pairFx = median(recent);
+    if (row.jpy != null) {
+      if (row.usdt > 0) pairFx = row.jpy / row.usdt;
+      return row.jpy;
     }
-    // 円建てペアが始まったあとで円建ての足が欠けた日は、直前までのドル円をそのまま使う
+    // ペアが始まったあとで円建ての足が欠けた日は、直前のドル円で換算する
     return row.usdt * (pairFx ?? fallbackUsdJpy(row.day + DAY) * scale);
   });
-  const latestJpy = jpyKlines.length ? klineClose(jpyKlines[jpyKlines.length - 1]) : null;
-  return { days: rows.map((row) => row.day), closes, volumes: rows.map((row) => row.volume), lastPrice: latestJpy };
+  const lastRow = rows[rows.length - 1];
+  return {
+    days: rows.map((row) => row.day),
+    closes,
+    volumes: rows.map((row) => row.volume),
+    converted: Boolean(lastRow) && lastRow.jpy == null,
+  };
 }
 
 /**

@@ -146,33 +146,33 @@ test('tableUsdJpy: 月の 15 日がその月の平均、間は直線、表の外
   }
 });
 
-test('mergeToJpy: USDT 建て × ドル円。円建てペアが始まる前は表の値を、ペアの水準に合わせて使う', () => {
+test('mergeToJpy: 円建てペアがある日はその終値、それより前は USDT 建て × 表のドル円', () => {
   const kline = (day, close, volume = 0) => [day * DAY * 1000, '0', '0', '0', String(close), '0', 0, String(volume)];
-  const usdt = [kline(1, 10, 5), kline(2, 20, 6), kline(3, 30, 7), kline(4, 40, 8)];
-  // 3日目から円建てペアがあり、そこから求めたドル円は 165。表は 150 → 表の区間は 1.1 倍して使う
-  const jpy = [kline(3, 4950), kline(4, 6600)];
+  // USDT 建ては 1〜60 日目、ずっと 100。円建てペアは 11 日目に上場
+  const usdt = Array.from({ length: 60 }, (_, i) => kline(i + 1, 100, i + 1));
+  // 上場直後の 7 日（11〜17 日目）は実勢より 4% 安く、18 日目からドル円 165 相当
+  const jpy = Array.from({ length: 50 }, (_, i) => kline(i + 11, i < 7 ? 15840 : 16500));
   const merged = mergeToJpy(usdt, jpy, () => 150);
-  assert.deepEqual(merged.days, [1 * DAY, 2 * DAY, 3 * DAY, 4 * DAY]);
-  assert.deepEqual(merged.closes.map(Math.round), [1650, 3300, 4950, 6600]);
-  assert.deepEqual(merged.volumes, [5, 6, 7, 8]);
-  assert.equal(merged.lastPrice, 6600);
-  // つなぎ目の前後で、騰落率が USDT 建てと一致する（見かけの値動きが無い）
-  assert.ok(Math.abs(merged.closes[2] / merged.closes[1] - 30 / 20) < 1e-12);
+  assert.equal(merged.days.length, 60);
+  assert.deepEqual(merged.volumes.slice(0, 3), [1, 2, 3]);
+  // 18 日目以降は円建ての終値そのもの
+  assert.equal(merged.closes[17], 16500);
+  assert.equal(merged.closes[59], 16500);
+  // それより前は表のドル円 150 を、ペアの水準（165）に合わせて 1.1 倍して使う。上場直後の安値は使わない
+  assert.deepEqual(merged.closes.slice(0, 17).map(Math.round), Array(17).fill(16500));
+  assert.equal(merged.converted, false);
   // 円建てペアが無ければ表のドル円のまま
-  assert.deepEqual(mergeToJpy(usdt, [], () => 100).closes, [1000, 2000, 3000, 4000]);
-  assert.equal(mergeToJpy(usdt, [], () => 100).lastPrice, null);
+  assert.deepEqual(mergeToJpy(usdt.slice(0, 3), [], () => 100).closes, [10000, 10000, 10000]);
 });
 
-test('mergeToJpy: 円建てペアの 1 日だけの値のずれや欠けた足で、見かけの値動きを作らない', () => {
+test('mergeToJpy: 円建ての足が欠けた日は、直前のドル円で USDT 建てから換算する', () => {
   const kline = (day, close) => [day * DAY * 1000, '0', '0', '0', String(close), '0', 0, '0'];
-  const usdt = Array.from({ length: 12 }, (_, i) => kline(i + 1, 100));
-  // ドル円 150 のはずが、6日目だけ取引が薄くて 4% 安い。9日目は円建ての足が無い
-  const jpy = usdt.map((k, i) => kline(i + 1, i + 1 === 6 ? 14400 : 15000)).filter((_, i) => i + 1 !== 9);
-  const merged = mergeToJpy(usdt, jpy, () => 150);
-  assert.deepEqual(merged.closes.map(Math.round), Array(12).fill(15000));
-  // 最初の重なりの日がずれていても、過去の水準は中央値で決まる
-  const badFirst = mergeToJpy([kline(1, 100), ...usdt.map((k, i) => kline(i + 2, 100))], [kline(2, 14000), ...usdt.slice(1).map((k, i) => kline(i + 3, 15000))], () => 150);
-  assert.equal(Math.round(badFirst.closes[0]), 15000);
+  const usdt = [...Array.from({ length: 20 }, (_, i) => kline(i + 1, 100)), kline(21, 110)];
+  // 円建ては 20 日目まで（ドル円 150）。最新の 21 日目の足がまだ無い
+  const jpy = Array.from({ length: 20 }, (_, i) => kline(i + 1, 15000));
+  const merged = mergeToJpy(usdt, jpy, () => 140);
+  assert.equal(Math.round(merged.closes[20]), 16500);
+  assert.equal(merged.converted, true);
 });
 
 test('mergeUsdHistory: 週次しかない期間を日足で置き換え、細かい期間は元のまま使う', () => {
@@ -247,7 +247,7 @@ test('ruleTriggers: 当日の終値が水準を越えると、ルールの状態
     const triggers = ruleTriggers(closes, rules);
     for (const rule of rules.filter((r) => r.id !== 'hold')) {
       const trigger = triggers[rule.id];
-      if (!trigger) continue;
+      if (!trigger || trigger.level <= 0) continue; // 0 以下は「どんな終値でも切り替わらない」
       assert.equal(trigger.crossing, rule.heldNow ? 'below' : 'above');
       const withLast = (close) => evaluateRules([...closes.slice(0, -1), close]).rules.find((r) => r.id === rule.id).heldNow;
       const beyond = trigger.crossing === 'above' ? trigger.level * 1.001 : trigger.level * 0.999;
@@ -256,6 +256,41 @@ test('ruleTriggers: 当日の終値が水準を越えると、ルールの状態
       assert.equal(withLast(short), rule.heldNow, `${rule.id}: 水準の手前では変わらない`);
     }
   }
+});
+
+test('ruleTriggers: 当日に切り替わったばかりの日は、越えた線に戻るだけで元の状態に戻る', async () => {
+  const { evaluateRules, ruleTriggers } = await import('../../docs/js/indicators.js');
+  const check = (closes, expected) => {
+    const { rules } = evaluateRules(closes);
+    const channel = rules.find((r) => r.id === 'channel');
+    assert.equal(channel.heldNow, expected.heldNow);
+    assert.deepEqual(ruleTriggers(closes, rules).channel, expected.trigger);
+    // 水準の少し先・少し手前で、実際に状態が変わる・変わらないことを確かめる
+    const withLast = (close) => evaluateRules([...closes.slice(0, -1), close]).rules.find((r) => r.id === 'channel').heldNow;
+    const { level, crossing } = expected.trigger;
+    assert.equal(withLast(crossing === 'above' ? level * 1.001 : level * 0.999), !expected.heldNow);
+    assert.equal(withLast(crossing === 'above' ? level * 0.999 : level * 1.001), expected.heldNow);
+  };
+  // 保有中（途中で高値を更新済み）で、直近 20 日は 100〜105 の範囲。当日 99 で安値を割った
+  const range = Array.from({ length: 20 }, (_, i) => 100 + (i % 6));
+  const holding = [...Array(25).fill(90), 110, ...range];
+  check([...holding, 99], { heldNow: false, trigger: { level: 100, crossing: 'above' } });
+  // 同じ状況で当日は 102（切り替わっていない）→ 安値 100 を下回ると退避
+  check([...holding, 102], { heldNow: true, trigger: { level: 100, crossing: 'below' } });
+  // 退避中で、当日 120 で高値を抜いた → 高値 105 以下に戻れば退避のまま
+  const out = [...Array(25).fill(120), 80, ...range];
+  check([...out, 120], { heldNow: true, trigger: { level: 105, crossing: 'below' } });
+  check([...out, 102], { heldNow: false, trigger: { level: 105, crossing: 'above' } });
+});
+
+test('ruleTriggers: どんな終値でも切り替わらないときは 0 以下の水準を返す', async () => {
+  const { evaluateRules, ruleTriggers } = await import('../../docs/js/indicators.js');
+  // 長く上がり続けたあとなので、1 日の終値ではゴールデンクロスは崩れない
+  const closes = Array.from({ length: 400 }, (_, i) => 100 * 1.01 ** i);
+  const { rules } = evaluateRules(closes);
+  const trigger = ruleTriggers(closes, rules).golden_cross;
+  assert.equal(trigger.crossing, 'below');
+  assert.ok(trigger.level <= 0);
 });
 
 test('ruleTriggers: 履歴が足りないルールは null', async () => {

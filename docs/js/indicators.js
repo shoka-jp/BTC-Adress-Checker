@@ -382,9 +382,10 @@ export function evaluateRules(closes) {
  * 移動平均には当日の終値自身も含まれるので、それを織り込んで解いた値を返す。
  *
  * @param {number[]} closes 最後の要素が当日（途中経過でもよい）
- * @param {{id: string, heldNow: boolean}[]} rules evaluateRules の結果
+ * @param {{id: string, heldNow: boolean, held: boolean[]}[]} rules evaluateRules の結果
  * @returns {Object<string, {level: number, crossing: 'above'|'below'}|null>}
- *   crossing が above なら「終値が level を上回ると切り替わる」。水準が存在しないときは null
+ *   crossing が above なら「終値が level を上回ると切り替わる」。level が 0 以下なら、どんな終値でも
+ *   切り替わらない。履歴が足りず計算できないときは null
  */
 export function ruleTriggers(closes, rules) {
   const last = closes.length - 1;
@@ -400,10 +401,15 @@ export function ruleTriggers(closes, rules) {
       level = (sumBefore(199) - 4 * sumBefore(49)) / 3;
     } else if (rule.id === 'channel' && last >= 20) {
       const window = closes.slice(last - 20, last);
-      level = rule.heldNow ? Math.min(...window) : Math.max(...window);
+      const high = Math.max(...window);
+      const low = Math.min(...window);
+      // このルールは前日の状態を引き継ぐ: 高値を上回れば保有、安値を下回れば退避、その間なら前日のまま。
+      // だから当日すでに切り替わっている場合は、越えたばかりの線に戻るだけで元の状態に戻る
+      const flippedToday = rule.held[last - 1] !== rule.heldNow;
+      level = rule.heldNow === flippedToday ? high : low;
     }
     // 保有中は下回ると退避、退避中は上回ると保有
-    triggers[rule.id] = level != null && level > 0 ? { level, crossing: rule.heldNow ? 'below' : 'above' } : null;
+    triggers[rule.id] = level != null ? { level, crossing: rule.heldNow ? 'below' : 'above' } : null;
   }
   return triggers;
 }

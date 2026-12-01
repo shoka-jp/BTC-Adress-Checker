@@ -202,9 +202,14 @@ async function pollTip() {
     if (hash !== feed.tipHash) {
       const latest = await api('/v1/blocks');
       const initial = feed.floor == null;
+      // 今回より前に読めていた最新の高さ。これより新しいブロックだけを「新着」として通知する
+      const knownTip = feed.blocks.size ? Math.max(...feed.blocks.keys()) : null;
       // 長く止まっていて、一覧に載っている範囲より古い側に穴が空いたら、古い分は捨てて連続した範囲だけにする
-      const gap = feed.blocks.size > 0 && latest[latest.length - 1].height > Math.max(...feed.blocks.keys()) + 1;
-      if (gap) feed.blocks.clear();
+      const gap = knownTip != null && latest[latest.length - 1].height > knownTip + 1;
+      if (gap) {
+        feed.blocks.clear();
+        scheduleFeedRender();
+      }
       // floor = ここより新しいブロックはすべて読んでおく、という下限
       if (initial || gap) feed.floor = latest[0].height - BLOCKS_PER_LOAD + 1;
       const first = feed.blocks.size === 0;
@@ -217,8 +222,10 @@ async function pollTip() {
       // ブロック一覧は最新ハッシュより数秒遅れて更新されることがある。
       // 一覧にまだ載っていなければ「確認済み」にせず、次の確認で取り直す
       if (latest[0].id === hash) feed.tipHash = hash;
-      if (!initial) {
-        announce(fresh);
+      // 読み直した古いブロックや、初回の読み込みは新着として扱わない
+      const arrived = knownTip == null ? [] : fresh.filter((b) => b.height > knownTip);
+      if (arrived.length) {
+        announce(arrived);
         if (currentView === 'watch') refreshWatch();
       }
     }
@@ -1213,7 +1220,9 @@ const times = (value) => `${number(value, value < 10 ? 2 : value < 100 ? 1 : 0)}
 /** ルールが切り替わる価格水準の説明。いまの終値からの距離つき。 */
 function triggerText(rule, trigger, close) {
   if (rule.id === 'hold') return null;
-  if (!trigger) return '切り替わる水準を計算できません';
+  if (!trigger) return '履歴が足りず、切り替わる水準を計算できません';
+  // 水準が 0 以下なら、どんな終値でも切り替わらない
+  if (trigger.level <= 0) return '本日の終値では切り替わりません';
   const distance = trigger.level / close - 1;
   // 現実的でないほど遠い水準は、数字を出しても意味がない
   if (Math.abs(distance) > 0.5) return `本日の終値では切り替わりません（水準まで ${signedPct(distance)}）`;
@@ -1290,7 +1299,11 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
   const tiles = h(
     'div',
     { class: 'tiles' },
-    tile(`${label} 現在値`, yen(series.lastPrice ?? closes[last]), h('span', { class: signClass(dayChange) }, `前日終値比 ${signedPct(dayChange)}`)),
+    tile(
+      `${label} 現在値`,
+      yen(closes[last]),
+      h('span', {}, h('span', { class: signClass(dayChange) }, `前日終値比 ${signedPct(dayChange)}`), series.converted && '（円建ての足が無く、USDT 建てから換算）'),
+    ),
     tile('200日線との差', x.ratio200[last] != null ? signedPct(x.ratio200[last] - 1) : '—', rankText(x.ratioRank[last])),
     tile('1年高値からの下落', signedPct(x.drawdown[last]), rankText(x.drawdownRank[last])),
     tile('RSI（14日）', x.rsi14[last] != null ? number(x.rsi14[last], 0) : '—', '30未満で売られすぎ・70超で買われすぎ'),
@@ -1460,7 +1473,7 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
         { class: 'note' },
         '実績は、その兆候が出ていた日の騰落率を全日の平均と比べたものです。判定は「該当日をまとめて前後にずらした場合」との比較で、相場全体が上がっていた時期にたまたま出ていただけの兆候は評価が下がります。',
         `${signals.length} 個の兆候を ${SIGNAL_HORIZONS.length} つの期間で調べているので、意味のない兆候でも 3〜4 個に 1 個はどちらかの期間で「やや良い」以上になります。上の「実績がはっきりしている」は両方の期間で上位 10% に入るものだけを数えており、偶然で当てはまるのは 2〜4% です。`,
-        '判定は平均の騰落率にもとづきます。平均と中央値が大きく食い違う兆候は、少数の急騰・急落が平均を動かしています（例: 「過熱」のあとは、平均では大きく上がっていても、中央値ではほぼ横ばいです）。ふだんの結果は中央値と「上昇した割合」、まれな大きな動きまで含めた結果は平均で見てください。',
+        '判定は平均の騰落率にもとづきます。平均と中央値が大きく食い違う兆候は、少数の急騰・急落が平均を動かしています。ふだんの結果は中央値と「上昇した割合」、まれな大きな動きまで含めた結果は平均で見てください。',
         '「200日線の上／下」「ゴールデンクロス／デッドクロス」「90日前より高い／安い」は同じ情報の裏表なので、片方に実績があればもう片方にも実績が出ます。出来高は USDT 建ての売買代金です。1 日分がそろわないと比べられないので、「出来高を伴う」兆候だけは確定した前日までで判定しています。',
         '過去に当たっていた兆候が今後も当たるとは限りません。売買の判断はご自身の責任で行ってください。',
       ),

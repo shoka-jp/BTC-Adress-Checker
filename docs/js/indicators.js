@@ -107,6 +107,7 @@ export function buildIndicators(closes, volumes = []) {
 /**
  * 兆候の定義。side が buy なら「その後に上がる」ほど、exit なら「その後に下がる」ほど当たり。
  * test は必要な指標がまだ無い日には false を返す。
+ * fullDay の兆候は 1 日分の売買代金がそろわないと判定できないので、現在の状態は確定済みの前日で見る。
  */
 export const SIGNALS = [
   {
@@ -149,6 +150,7 @@ export const SIGNALS = [
     side: 'buy',
     label: '出来高を伴う上昇',
     hint: '売買代金が20日平均の2倍超で、前日比3%以上の上昇',
+    fullDay: true,
     test: (x, i) => x.volumeRatio[i] != null && x.volumeRatio[i] > VOLUME_SURGE && x.change1[i] >= SURGE_MOVE,
   },
   {
@@ -212,6 +214,7 @@ export const SIGNALS = [
     side: 'exit',
     label: '出来高を伴う下落',
     hint: '売買代金が20日平均の2倍超で、前日比3%以上の下落',
+    fullDay: true,
     test: (x, i) => x.volumeRatio[i] != null && x.volumeRatio[i] > VOLUME_SURGE && x.change1[i] <= -SURGE_MOVE,
   },
   {
@@ -237,7 +240,7 @@ export const SIGNALS = [
  * @param {number[]} closes 日足の終値（最後の要素が最新。当日の途中経過でもよい）
  * @param {{volumes?: number[], horizons?: number[]}} [options] volumes は closes と同じ並びの売買代金
  * @returns {{indicators, firstIndex, signals: {id, side, label, hint, active, streak, days, stats}[]}}
- *   streak は現在の状態（点灯または消灯）が続いている日数
+ *   asOf は現在の状態を見た日の位置、streak はその状態（点灯または消灯）が続いている日数
  */
 export function evaluateSignals(closes, { volumes = [], horizons = SIGNAL_HORIZONS } = {}) {
   const indicators = buildIndicators(closes, volumes);
@@ -247,9 +250,11 @@ export function evaluateSignals(closes, { volumes = [], horizons = SIGNAL_HORIZO
 
   const signals = SIGNALS.map((signal) => {
     const on = closes.map((_, i) => signal.test(indicators, i));
-    // 現在の状態（点灯 or 消灯）が何日続いているか
+    // 現在の状態を見る日。途中経過の当日では判定できない兆候は、確定済みの前日
+    const asOf = signal.fullDay ? Math.max(0, last - 1) : last;
+    // その状態（点灯 or 消灯）が何日続いているか
     let streak = 0;
-    while (streak <= last && on[last - streak] === on[last]) streak += 1;
+    while (streak <= asOf && on[asOf - streak] === on[asOf]) streak += 1;
 
     const stats = horizons.map((horizon) => {
       const baseline = [];
@@ -263,7 +268,9 @@ export function evaluateSignals(closes, { volumes = [], horizons = SIGNAL_HORIZO
       side: signal.side,
       label: signal.label,
       hint: signal.hint,
-      active: on[last] === true,
+      active: on[asOf] === true,
+      asOf,
+      fullDay: signal.fullDay === true,
       streak,
       days: on.slice(firstIndex).filter(Boolean).length,
       stats,

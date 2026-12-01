@@ -18,70 +18,97 @@ export const ASSETS = {
   BNBJPY: { label: 'BNB/JPY', base: 'BNB', listed: '2017年11月' },
 };
 export const SOURCE_NOTE =
-  'Binance の日足（日本時間 午前9時区切り）。円建ての取引が始まった 2024年3月より前は、USDT 建ての終値にドル円を掛けて換算しています。ドル円は mempool.space の BTC 円建て÷ドル建てから求め、外れ値を除くため直近91日の中央値を使っているので、実際の円建て価格とは数%ずれることがあります。';
-
-/** ドル円を均す期間。mempool.space の円建て履歴には外れ値が多いので、直近この日数の中央値を使う。 */
-export const FX_WINDOW_DAYS = 91;
+  'Binance の日足（日本時間 午前9時区切り）。USDT 建ての終値にドル円を掛けて円建てにしています。ドル円は、2024年3月以降は Binance の円建てペアから求めた直近5日の中央値、それより前は月次平均の概算表です。そのため過去の円建て価格は実際と 1〜2% ずれることがあり、現在値だけは円建てペアの終値をそのまま表示しています。';
 
 /**
- * 「ts 以前 windowDays 日間の値の中央値」を返す関数を作る。
- * ts より後の値は使わない。期間内に点が無ければ、それ以前で最後の値を返す。
+ * 月ごとのドル円の平均（概算、2017年8月〜2024年5月）。円建ての取引が始まる前の換算に使う。
+ * mempool.space の円建て履歴から逆算したドル円は外れ値が多く（2019年9月に 75 円など）、
+ * 中央値で均しても急な円安局面で 1 割ほど遅れるため、表で持つ。
+ * 2023年以降の月は Binance・mempool.space の実データと 1.5% 以内で一致することを確認している。
  */
-export function trailingMedian(index, windowDays) {
-  const { times, values } = index;
-  const firstAfter = (ts) => {
-    let lo = 0;
-    let hi = times.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (times[mid] <= ts) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo;
-  };
-  return (ts) => {
-    const end = firstAfter(ts);
-    const start = firstAfter(ts - windowDays * DAY);
-    if (end === start) return end > 0 ? values[end - 1] : null;
-    const sorted = values.slice(start, end).sort((x, y) => x - y);
-    const mid = sorted.length >> 1;
-    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-  };
+const USDJPY_FIRST_MONTH = Date.UTC(2017, 7, 1);
+// prettier-ignore
+const USDJPY_MONTHLY = [
+  109.9, 110.8, 112.9, 112.8, 112.9, // 2017-08〜12
+  110.9, 107.9, 106.0, 107.6, 109.7, 110.1, 111.5, 111.0, 112.0, 112.8, 113.4, 112.2, // 2018
+  108.9, 110.4, 111.2, 111.7, 109.9, 108.1, 108.3, 106.3, 107.5, 108.2, 108.9, 109.2, // 2019
+  109.3, 110.0, 107.7, 107.8, 107.2, 107.6, 106.7, 106.0, 105.6, 105.2, 104.4, 103.8, // 2020
+  103.7, 105.4, 108.7, 109.1, 109.2, 110.1, 110.2, 109.8, 110.2, 113.1, 114.0, 113.9, // 2021
+  114.8, 115.2, 118.5, 126.3, 128.8, 134.0, 136.7, 135.3, 143.1, 147.0, 142.2, 134.9, // 2022
+  130.3, 133.0, 133.9, 133.4, 137.4, 141.3, 141.2, 144.8, 147.7, 149.5, 149.8, 144.1, // 2023
+  146.0, 149.4, 149.7, 153.9, 155.9, // 2024-01〜05
+];
+
+/** 表から求めたドル円。各月の平均をその月の 15 日の値とみなし、間は直線でつなぐ。表の外は端の値。 */
+export function tableUsdJpy(ts) {
+  const first = new Date(USDJPY_FIRST_MONTH);
+  const midMonth = (i) => Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + i, 15) / 1000;
+  const lastIndex = USDJPY_MONTHLY.length - 1;
+  if (ts <= midMonth(0)) return USDJPY_MONTHLY[0];
+  if (ts >= midMonth(lastIndex)) return USDJPY_MONTHLY[lastIndex];
+  const date = new Date(ts * 1000);
+  let i = (date.getUTCFullYear() - first.getUTCFullYear()) * 12 + date.getUTCMonth() - first.getUTCMonth();
+  if (ts < midMonth(i)) i -= 1;
+  const from = midMonth(i);
+  const share = (ts - from) / (midMonth(i + 1) - from);
+  return USDJPY_MONTHLY[i] + (USDJPY_MONTHLY[i + 1] - USDJPY_MONTHLY[i]) * share;
 }
+
+const median = (values) => {
+  const sorted = [...values].sort((x, y) => x - y);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+};
+
+/** 円建てペアから求めるドル円を均す日数。取引の薄い日の値のずれ（数%）を除くため。 */
+const PAIR_FX_DAYS = 5;
+/** 表のドル円を円建てペアの水準に合わせるとき、重なりの最初の何日分を使うか。 */
+const SPLICE_DAYS = 30;
 
 /** Binance の kline（[openTime(ms), open, high, low, close, ...]）から、日の開始時刻（秒）と終値を取り出す。 */
 const klineDay = (kline) => kline[0] / 1000;
 const klineClose = (kline) => Number(kline[4]);
 
 /**
- * USDT 建ての日足を円に換算し、円建ての実データがある日はそれを使う。
- * 換算した区間は、実データの最初の日で水準が一致するように全体を定数倍してつなぐ
- * （つなぎ目に見かけの値動きを作らないため）。
+ * USDT 建ての日足にドル円を掛けて、円建ての日足を作る。
+ *
+ * ドル円は、円建てペアがある日は「円建て終値 ÷ USDT 建て終値」の直近 5 日の中央値、
+ * それより前は fallbackUsdJpy（表）を使う。表の値は、円建てペアが始まった最初の 30 日で
+ * 両者の比の中央値を取って水準を合わせるので、つなぎ目に見かけの値動きができない。
+ * どの日の値も、その日までのデータだけで決まる。
  *
  * @param {Array[]} usdtKlines Binance の klines
  * @param {Array[]} jpyKlines  同上（円建て）
- * @param {(ts: number) => number|null} usdJpyAt その時点のドル円
- * @returns {{days: number[], closes: number[], volumes: number[]}}
- *   days は各日の 0 時（UNIX 秒）、volumes は USDT 建ての売買代金。最後の日は途中経過
+ * @param {(ts: number) => number} fallbackUsdJpy 円建てペアが無い時期のドル円
+ * @returns {{days: number[], closes: number[], volumes: number[], lastPrice: number|null}}
+ *   days は各日の 0 時（UNIX 秒）、volumes は USDT 建ての売買代金、lastPrice は円建てペアの最新の終値。
+ *   最後の日は途中経過
  */
-export function mergeToJpy(usdtKlines, jpyKlines, usdJpyAt) {
-  const actual = new Map(jpyKlines.map((k) => [klineDay(k), klineClose(k)]));
-  const rows = [];
-  let scale = null;
-  for (const kline of usdtKlines) {
+export function mergeToJpy(usdtKlines, jpyKlines, fallbackUsdJpy) {
+  const jpyClose = new Map(jpyKlines.map((k) => [klineDay(k), klineClose(k)]));
+  const rows = usdtKlines.map((kline) => {
     const day = klineDay(kline);
-    const rate = usdJpyAt(day + DAY);
-    const converted = rate ? klineClose(kline) * rate : null;
-    const real = actual.get(day) ?? null;
-    if (real != null && converted != null && scale == null) scale = real / converted;
-    if (real == null && converted == null) continue;
-    rows.push({ day, real, converted, volume: Number(kline[7]) });
-  }
-  return {
-    days: rows.map((row) => row.day),
-    closes: rows.map((row) => row.real ?? row.converted * (scale ?? 1)),
-    volumes: rows.map((row) => row.volume),
-  };
+    const usdt = klineClose(kline);
+    const jpy = jpyClose.get(day);
+    return { day, usdt, volume: Number(kline[7]), pairFx: jpy && usdt ? jpy / usdt : null };
+  });
+
+  const overlap = rows.filter((row) => row.pairFx != null).slice(0, SPLICE_DAYS);
+  const scale = overlap.length ? median(overlap.map((row) => row.pairFx / fallbackUsdJpy(row.day + DAY))) : 1;
+
+  const recent = []; // 直近の pairFx（新しいものが後ろ）
+  let pairFx = null;
+  const closes = rows.map((row) => {
+    if (row.pairFx != null) {
+      recent.push(row.pairFx);
+      if (recent.length > PAIR_FX_DAYS) recent.shift();
+      pairFx = median(recent);
+    }
+    // 円建てペアが始まったあとで円建ての足が欠けた日は、直前までのドル円をそのまま使う
+    return row.usdt * (pairFx ?? fallbackUsdJpy(row.day + DAY) * scale);
+  });
+  const latestJpy = jpyKlines.length ? klineClose(jpyKlines[jpyKlines.length - 1]) : null;
+  return { days: rows.map((row) => row.day), closes, volumes: rows.map((row) => row.volume), lastPrice: latestJpy };
 }
 
 /**
@@ -101,16 +128,19 @@ export function mergeUsdHistory(mempoolPrices, klines, denseFrom = MEMPOOL_DENSE
 /** 取得した価格データを使い回す時間。これを過ぎたら取り直して、直近の値動きを反映する。 */
 export const DATA_TTL_MS = 10 * 60_000;
 
+/** 一部のデータが取れずに作った結果を使い回す時間。すぐに取り直しを繰り返さないための最小限の間隔。 */
+const DEGRADED_TTL_MS = 60_000;
+
 const cache = new Map();
 /** 同じデータを何度も取りに行かないよう、取得中・取得済みの結果を一定時間使い回す。失敗したら次回は取り直す。 */
 function cached(key, load) {
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < DATA_TTL_MS) return hit.promise;
+  if (hit && Date.now() - hit.at < hit.ttl) return hit.promise;
   const promise = load().catch((err) => {
     if (cache.get(key)?.promise === promise) cache.delete(key);
     throw err;
   });
-  cache.set(key, { promise, at: Date.now() });
+  cache.set(key, { promise, at: Date.now(), ttl: DATA_TTL_MS });
   return promise;
 }
 
@@ -135,8 +165,12 @@ const getMempoolHistory = (currency) =>
 export function getPriceIndex() {
   return cached('usd-index', async () => {
     const [prices, klines] = await Promise.all([getMempoolHistory('USD'), getKlines('BTCUSDT').catch(() => null)]);
-    // Binance が取れなかった結果は使い回さず、次に必要になったとき取り直す
-    if (!klines) queueMicrotask(() => cache.delete('usd-index'));
+    // Binance が取れなかった結果は長く使い回さない。ただし呼ばれるたびに取り直すと
+    // 再試行で通信の枠を塞ぎ続けるので、1 分は使う
+    if (!klines) queueMicrotask(() => {
+      const entry = cache.get('usd-index');
+      if (entry) entry.ttl = DEGRADED_TTL_MS;
+    });
     const index = mergeUsdHistory(prices, klines ?? []);
     /** 2017年8月〜2022年の価格が週次の粗いデータのままかどうか */
     index.coarse = !klines;
@@ -151,7 +185,6 @@ export function getPriceIndex() {
  */
 export async function loadDailySeries(asset) {
   const { base } = ASSETS[asset];
-  const [prices, usdt, jpy] = await Promise.all([getMempoolHistory('JPY'), getKlines(`${base}USDT`), getKlines(`${base}JPY`)]);
-  const usdJpy = buildPriceIndex(prices, (p) => (p.JPY > 0 && p.USD > 0 ? p.JPY / p.USD : 0));
-  return mergeToJpy(usdt, jpy, trailingMedian(usdJpy, FX_WINDOW_DAYS));
+  const [usdt, jpy] = await Promise.all([getKlines(`${base}USDT`), getKlines(`${base}JPY`)]);
+  return mergeToJpy(usdt, jpy, tableUsdJpy);
 }

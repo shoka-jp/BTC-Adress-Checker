@@ -13,7 +13,20 @@ export class ApiError extends Error {
   }
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** ms だけ待つ。待っている間に signal が中断されたら、すぐに中断のエラーで終わる。 */
+const sleep = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 
 let active = 0;
 const waiting = [];
@@ -68,12 +81,12 @@ export async function request(url, { text = false, signal, retries = 4 } = {}) {
       } catch (err) {
         if (signal?.aborted) throw err;
         if (attempt >= retries) throw new ApiError(0, `${new URL(url).host} に接続できませんでした`);
-        await sleep(1000 * (attempt + 1));
+        await sleep(1000 * (attempt + 1), signal);
         continue;
       }
       if (result.ok) return result.data;
       if ((result.status === 429 || result.status >= 500) && attempt < retries) {
-        await sleep(1500 * 2 ** attempt);
+        await sleep(1500 * 2 ** attempt, signal);
         continue;
       }
       throw new ApiError(result.status, result.body || `HTTP ${result.status}`);
@@ -103,6 +116,6 @@ export async function fetchAddressTxs(address, { maxTxs, startTs = null, onProgr
     if (startTs != null && oldest.status.block_time < startTs) return { txs, truncated: false };
     if (txs.length >= maxTxs) return { txs, truncated: true };
     lastTxid = oldest.txid;
-    await sleep(150);
+    await sleep(150, signal);
   }
 }

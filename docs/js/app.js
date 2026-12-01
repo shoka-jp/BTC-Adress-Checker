@@ -1088,6 +1088,7 @@ const signalsView = {
   dispose: null,
   token: 0,
   guideOpen: false,
+  chartRule: store.get('chartRule', 'channel'), // 価格チャートに売買の位置を出すルール
 };
 
 const verdictOf = (signal, stat) => judgeTiming(SIDE_TO_TIMING[signal.side], stat);
@@ -1282,6 +1283,7 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
   );
 
   const exitRuleStates = ruleResult.rules.filter((rule) => rule.id !== 'hold');
+  const chartRule = exitRuleStates.find((rule) => rule.id === signalsView.chartRule) ?? exitRuleStates[0];
   const active = (side) => signals.filter((signal) => signal.side === side && signal.active);
   const activeList = (side) => {
     const list = active(side);
@@ -1386,15 +1388,38 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
     h(
       'div',
       { class: 'panel' },
-      h('h2', {}, `${label} と移動平均`, h('small', {}, '直近3年')),
+      h('h2', {}, `${label} と売買の位置`, h('small', {}, '直近3年')),
+      h(
+        'div',
+        { class: 'toolbar' },
+        h(
+          'label',
+          {},
+          '印を出すルール',
+          h(
+            'select',
+            {
+              onchange: (event) => {
+                signalsView.chartRule = event.target.value;
+                store.set('chartRule', signalsView.chartRule);
+                renderSignals(asset, signalsView.cache.get(asset));
+              },
+            },
+            exitRuleStates.map((rule) => h('option', { value: rule.id, selected: rule.id === chartRule.id }, rule.label)),
+          ),
+        ),
+      ),
       h(
         'div',
         { class: 'legend' },
         h('span', {}, h('i', { class: 'line', style: 'background:var(--text)' }), '終値'),
-        h('span', {}, h('i', { class: 'line', style: 'background:var(--series-out)' }), '50日線'),
+        h('span', {}, h('i', { class: 'line', style: 'background:var(--text-2)' }), '50日線'),
         h('span', {}, h('i', { class: 'line', style: 'background:var(--accent)' }), '200日線'),
+        h('span', {}, h('i', { class: 'tri-in' }), 'ルールが「買い」に切り替わった日'),
+        h('span', {}, h('i', { class: 'tri-out' }), '「退避」に切り替わった日'),
       ),
       chart,
+      h('p', { class: 'note' }, '印は、その日の終値でルールの状態が切り替わったことを示します（実際に売買できるのは、その終値が確定した日本時間 午前9時以降です）。'),
     ),
     rulesPanel(days, ruleResult, equityChart),
     whaleContext,
@@ -1443,9 +1468,22 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
     color: 'var(--text)',
     format: yenShort,
     lines: [
-      { name: '50日線', color: 'var(--series-out)', series: points(x.sma50) },
+      { name: '50日線', color: 'var(--text-2)', series: points(x.sma50) },
       { name: '200日線', color: 'var(--accent)', series: points(x.sma200) },
     ],
+    markerSize: 6,
+    // ルールの保有状態が前日から変わった日
+    markers: days
+      .map((day, i) => ({ day, i }))
+      .slice(Math.max(from, 1))
+      .filter(({ i }) => chartRule.held[i] !== chartRule.held[i - 1])
+      .map(({ day, i }) => ({
+        ts: day,
+        value: closes[i],
+        kind: chartRule.held[i] ? 'in' : 'out',
+        weight: 1,
+        text: `${chartRule.held[i] ? '買い' : '退避'}に切り替え（終値 ${yen(closes[i])}）`,
+      })),
   });
   signalsView.dispose = () => {
     disposeEquity();

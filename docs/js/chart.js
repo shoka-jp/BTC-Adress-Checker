@@ -75,6 +75,7 @@ function logTicks(min, max) {
  * @param {boolean} [opts.step]             階段状に描く
  * @param {(v: number) => string} opts.format 値の表示形式
  * @param {{ts: number, value: number, kind: 'in'|'out', weight: number, text: string}[]} [opts.markers]
+ * @param {number} [opts.markerSize] 印の大きさを固定する（省略時は weight に応じて変える）
  * @param {{name: string, color: string, series: [number, number][]}[]} [opts.lines] 同じ軸に重ねる線
  */
 export function renderChart(container, opts) {
@@ -85,7 +86,7 @@ export function renderChart(container, opts) {
   return () => observer.disconnect();
 }
 
-function drawChart(container, { series, seriesName, color, step = false, format, markers = [], lines = [] }) {
+function drawChart(container, { series, seriesName, color, step = false, format, markers = [], markerSize = null, lines = [] }) {
   container.replaceChildren();
   if (series.length < 2) {
     const empty = document.createElement('p');
@@ -156,7 +157,7 @@ function drawChart(container, { series, seriesName, color, step = false, format,
     .slice(0, MAX_MARKERS);
   const maxWeight = shown.length ? shown[0].weight : 1;
   const placed = shown.map((m) => {
-    const size = 5 + 7 * Math.sqrt(m.weight / maxWeight);
+    const size = markerSize ?? 5 + 7 * Math.sqrt(m.weight / maxWeight);
     const cx = x(m.ts);
     const cy = y(m.value);
     const dir = m.kind === 'in' ? -1 : 1;

@@ -230,4 +230,8 @@ test('evaluateRules: 上げ相場のあと暴落する系列で、200日線ル�
   assert.ok(byId.above_200.multiple > byId.hold.multiple);
   assert.ok(byId.above_200.exposure < 1);
   assert.equal(byId.hold.switches, 1);
+  // チャートに売買の位置を出すための、日ごとの保有状態
+  assert.equal(byId.above_200.held.length, 900);
+  assert.equal(byId.above_200.held[500], true);
+  assert.equal(byId.above_200.held[899], false);
 });

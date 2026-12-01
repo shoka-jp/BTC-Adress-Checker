@@ -359,7 +359,8 @@ export function backtestRule(closes, held, firstIndex, fee = RULE_FEE) {
 
 /**
  * 各ルールの成績と現在の状態。
- * @returns {{firstIndex, rules: {id, label, heldNow, streak, multiple, annualReturn, maxDrawdown, exposure, switches, equity}[]}}
+ * @returns {{firstIndex, rules: {id, label, heldNow, streak, held, multiple, annualReturn, maxDrawdown, exposure, switches, equity}[]}}
+ *   held は各日の終値時点で保有しているか
  *   streak は現在の状態（保有または退避）が続いている日数
  */
 export function evaluateRules(closes) {
@@ -371,7 +372,7 @@ export function evaluateRules(closes) {
     const held = rule.held(indicators);
     let streak = 0;
     while (streak <= last && held[last - streak] === held[last]) streak += 1;
-    return { id: rule.id, label: rule.label, heldNow: held[last], streak, ...backtestRule(closes, held, firstIndex) };
+    return { id: rule.id, label: rule.label, heldNow: held[last], streak, held, ...backtestRule(closes, held, firstIndex) };
   });
   return { firstIndex, rules };
 }

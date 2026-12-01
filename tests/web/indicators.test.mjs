@@ -235,3 +235,34 @@ test('evaluateRules: 上げ相場のあと暴落する系列で、200日線ル�
   assert.equal(byId.above_200.held[500], true);
   assert.equal(byId.above_200.held[899], false);
 });
+
+test('ruleTriggers: 当日の終値が水準を越えると、ルールの状態が実際に切り替わる', async () => {
+  const { evaluateRules, ruleTriggers } = await import('../../docs/js/indicators.js');
+  let seed = 7;
+  const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+  for (let trial = 0; trial < 40; trial += 1) {
+    let price = 100;
+    const closes = Array.from({ length: 320 + trial }, () => (price *= Math.exp(0.06 * (random() - 0.48))));
+    const { rules } = evaluateRules(closes);
+    const triggers = ruleTriggers(closes, rules);
+    for (const rule of rules.filter((r) => r.id !== 'hold')) {
+      const trigger = triggers[rule.id];
+      if (!trigger) continue;
+      assert.equal(trigger.crossing, rule.heldNow ? 'below' : 'above');
+      const withLast = (close) => evaluateRules([...closes.slice(0, -1), close]).rules.find((r) => r.id === rule.id).heldNow;
+      const beyond = trigger.crossing === 'above' ? trigger.level * 1.001 : trigger.level * 0.999;
+      const short = trigger.crossing === 'above' ? trigger.level * 0.999 : trigger.level * 1.001;
+      assert.equal(withLast(beyond), !rule.heldNow, `${rule.id}: 水準を越えたら切り替わる`);
+      assert.equal(withLast(short), rule.heldNow, `${rule.id}: 水準の手前では変わらない`);
+    }
+  }
+});
+
+test('ruleTriggers: 履歴が足りないルールは null', async () => {
+  const { evaluateRules, ruleTriggers } = await import('../../docs/js/indicators.js');
+  const closes = Array.from({ length: 50 }, (_, i) => 100 + i);
+  const triggers = ruleTriggers(closes, evaluateRules(closes).rules);
+  assert.equal(triggers.above_200, null);
+  assert.equal(triggers.golden_cross, null);
+  assert.deepEqual(triggers.channel, { level: 129, crossing: 'below' });
+});

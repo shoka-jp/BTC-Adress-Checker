@@ -376,3 +376,34 @@ export function evaluateRules(closes) {
   });
   return { firstIndex, rules };
 }
+
+/**
+ * 各ルールが切り替わる価格水準。当日の終値がこの水準を越えると、いまの状態（保有／退避）が反対に変わる。
+ * 移動平均には当日の終値自身も含まれるので、それを織り込んで解いた値を返す。
+ *
+ * @param {number[]} closes 最後の要素が当日（途中経過でもよい）
+ * @param {{id: string, heldNow: boolean}[]} rules evaluateRules の結果
+ * @returns {Object<string, {level: number, crossing: 'above'|'below'}|null>}
+ *   crossing が above なら「終値が level を上回ると切り替わる」。水準が存在しないときは null
+ */
+export function ruleTriggers(closes, rules) {
+  const last = closes.length - 1;
+  const sumBefore = (count) => closes.slice(last - count, last).reduce((a, b) => a + b, 0);
+  const triggers = {};
+  for (const rule of rules) {
+    let level = null;
+    if (rule.id === 'above_200' && last >= 199) {
+      // close > (S199 + close) / 200  ⟺  close > S199 / 199
+      level = sumBefore(199) / 199;
+    } else if (rule.id === 'golden_cross' && last >= 199) {
+      // (S49 + close) / 50 > (S199 + close) / 200  ⟺  close > (S199 − 4·S49) / 3
+      level = (sumBefore(199) - 4 * sumBefore(49)) / 3;
+    } else if (rule.id === 'channel' && last >= 20) {
+      const window = closes.slice(last - 20, last);
+      level = rule.heldNow ? Math.min(...window) : Math.max(...window);
+    }
+    // 保有中は下回ると退避、退避中は上回ると保有
+    triggers[rule.id] = level != null && level > 0 ? { level, crossing: rule.heldNow ? 'below' : 'above' } : null;
+  }
+  return triggers;
+}

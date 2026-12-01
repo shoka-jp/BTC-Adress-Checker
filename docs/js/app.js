@@ -1,7 +1,7 @@
 import { api, EXPLORER, fetchAddressTxs } from './api.js';
 import { analyze, BEHAVIOR_LABELS, priceAt, txDelta, WEIGHTS } from './analyzer.js';
 import { formatDate, renderChart } from './chart.js';
-import { evaluateRules, evaluateSignals, RULE_FEE, SIGNAL_HORIZONS } from './indicators.js';
+import { evaluateRules, evaluateSignals, RULE_FEE, ruleTriggers, SIGNAL_HORIZONS } from './indicators.js';
 import { ASSETS, DATA_TTL_MS, getPriceIndex, loadDailySeries, SOURCE_NOTE } from './market.js';
 import { holdingsCost, judgeTiming, MIN_FLOW_SATS, MIN_SAMPLE_DAYS, netFlowSince, timingReport, trackRecord, VERDICT_LABELS } from './signals.js';
 import {
@@ -1210,8 +1210,20 @@ function whaleContextPanel() {
 const RULE_COLORS = { hold: 'var(--text)', above_200: 'var(--accent)', golden_cross: 'var(--series-out)', channel: 'var(--series-in)' };
 const times = (value) => `${number(value, value < 10 ? 2 : value < 100 ? 1 : 0)}倍`;
 
-function rulesPanel(days, { rules, firstIndex }, chart) {
+/** ルールが切り替わる価格水準の説明。いまの終値からの距離つき。 */
+function triggerText(rule, trigger, close) {
+  if (rule.id === 'hold') return null;
+  if (!trigger) return '切り替わる水準を計算できません';
+  const distance = trigger.level / close - 1;
+  // 現実的でないほど遠い水準は、数字を出しても意味がない
+  if (Math.abs(distance) > 0.5) return `本日の終値では切り替わりません（水準まで ${signedPct(distance)}）`;
+  return `本日の終値が ${yen(trigger.level)}（いまより ${signedPct(distance)}）を${trigger.crossing === 'above' ? '上回る' : '下回る'}と「${rule.heldNow ? '退避' : '保有'}」に切り替え`;
+}
+
+function rulesPanel(days, closes, { rules, firstIndex }, chart) {
   const hold = rules.find((rule) => rule.id === 'hold');
+  const triggers = ruleTriggers(closes, rules);
+  const close = closes[closes.length - 1];
   return h(
     'div',
     { class: 'panel' },
@@ -1225,7 +1237,7 @@ function rulesPanel(days, { rules, firstIndex }, chart) {
         h(
           'thead',
           {},
-          h('tr', {}, h('th', {}, 'ルール'), h('th', {}, 'いまの状態'), h('th', { class: 'num' }, '資産の倍率'), h('th', { class: 'num' }, '年率'), h('th', { class: 'num' }, '最大の下落'), h('th', { class: 'num' }, '保有していた日'), h('th', { class: 'num' }, '売買回数')),
+          h('tr', {}, h('th', {}, 'ルール'), h('th', {}, 'いまの状態と、切り替わる水準'), h('th', { class: 'num' }, '資産の倍率'), h('th', { class: 'num' }, '年率'), h('th', { class: 'num' }, '最大の下落'), h('th', { class: 'num' }, '保有していた日'), h('th', { class: 'num' }, '売買回数')),
         ),
         h(
           'tbody',
@@ -1241,6 +1253,7 @@ function rulesPanel(days, { rules, firstIndex }, chart) {
                 rule.id === 'hold'
                   ? h('span', { class: 'muted' }, '—')
                   : h('span', { class: `chip ${rule.heldNow ? 'verdict-good' : 'chip-strong'}` }, `${rule.heldNow ? '保有' : '退避'} ${rule.streak} 日目`),
+                h('span', { class: 'sub' }, triggerText(rule, triggers[rule.id], close)),
               ),
               h('td', { class: 'num' }, times(rule.multiple)),
               h('td', { class: `num ${signClass(rule.annualReturn)}` }, signedPct(rule.annualReturn)),
@@ -1256,7 +1269,8 @@ function rulesPanel(days, { rules, firstIndex }, chart) {
     h(
       'p',
       { class: 'note' },
-      `終値で判断し、その終値で売買できたと仮定しています。手数料は1回あたり ${number(RULE_FEE * 100, 1)}% を引いていますが、税金は含めていません（売却のたびに利益が課税対象になるため、売買回数の多いルールほど実際の手取りは下がります）。`,
+      '「切り替わる水準」は本日の終値（日本時間 明朝9時に確定）に対するもので、日が変わると移動平均や20日の高値・安値が動くため水準も変わります。',
+      `成績は、終値で判断し、その終値で売買できたと仮定しています。手数料は1回あたり ${number(RULE_FEE * 100, 1)}% を引いていますが、税金は含めていません（売却のたびに利益が課税対象になるため、売買回数の多いルールほど実際の手取りは下がります）。`,
       `この期間の「ずっと保有」は最大で ${signedPct(hold.maxDrawdown)} 下落しました。ルールは下落を浅くする代わりに、上昇の一部を取り逃がします。相場の大きな波は数回しか含まれておらず、今後も同じ結果になるとは限りません。`,
     ),
   );
@@ -1421,7 +1435,7 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
       chart,
       h('p', { class: 'note' }, '印は、その日の終値でルールの状態が切り替わったことを示します（実際に売買できるのは、その終値が確定した日本時間 午前9時以降です）。'),
     ),
-    rulesPanel(days, ruleResult, equityChart),
+    rulesPanel(days, closes, ruleResult, equityChart),
     whaleContext,
     h(
       'div',

@@ -172,6 +172,8 @@ const feed = {
   notify: store.get('notify', false),
   tipHash: null,
   floor: null, // この高さ以上のブロックは読み込んでおく
+  seenTip: null, // 最後まで読み込めた確認の時点での最新の高さ。初回の読み込みが済むまでは null
+  unannounced: new Set(), // 新着として通知する予定のブロックの id。読み込みが途中で失敗しても次の確認まで持ち越す
   busy: false,
   renderQueued: false,
 };
@@ -202,10 +204,9 @@ async function pollTip() {
     if (hash !== feed.tipHash) {
       const latest = await api('/v1/blocks');
       const initial = feed.floor == null;
-      // 今回より前に読めていた最新の高さ。これより新しいブロックだけを「新着」として通知する
-      const knownTip = feed.blocks.size ? Math.max(...feed.blocks.keys()) : null;
+      const loadedTip = feed.blocks.size ? Math.max(...feed.blocks.keys()) : null;
       // 長く止まっていて、一覧に載っている範囲より古い側に穴が空いたら、古い分は捨てて連続した範囲だけにする
-      const gap = knownTip != null && latest[latest.length - 1].height > knownTip + 1;
+      const gap = loadedTip != null && latest[latest.length - 1].height > loadedTip + 1;
       if (gap) {
         feed.blocks.clear();
         scheduleFeedRender();
@@ -215,6 +216,11 @@ async function pollTip() {
       const first = feed.blocks.size === 0;
       // まだ読めていないブロック（前回失敗した分を含む）と、同じ高さで入れ替わったブロックを読む
       const fresh = latest.filter((b) => b.height >= feed.floor && feed.blocks.get(b.height)?.id !== b.id);
+      // 新着として通知するのは、前回までに確認した最新より新しいブロックと、同じ高さで入れ替わったブロック。
+      // 初回の読み込みや、読み直した古いブロックは含めない
+      if (feed.seenTip != null) {
+        for (const b of fresh) if (b.height > feed.seenTip || feed.blocks.has(b.height)) feed.unannounced.add(b.id);
+      }
       tip = latest[0];
       renderTicker();
       setStatus($('#whale-status'), first ? '直近のブロックを読み込み中…' : '新しいブロックを読み込み中…');
@@ -222,8 +228,10 @@ async function pollTip() {
       // ブロック一覧は最新ハッシュより数秒遅れて更新されることがある。
       // 一覧にまだ載っていなければ「確認済み」にせず、次の確認で取り直す
       if (latest[0].id === hash) feed.tipHash = hash;
-      // 読み直した古いブロックや、初回の読み込みは新着として扱わない
-      const arrived = knownTip == null ? [] : fresh.filter((b) => b.height > knownTip);
+      // ここまで来たら floor 以上はすべて読めている。前回の確認が途中で失敗していた分も、まとめて通知する
+      feed.seenTip = latest[0].height;
+      const arrived = [...feed.blocks.values()].filter((b) => feed.unannounced.has(b.id)).sort((x, y) => y.height - x.height);
+      feed.unannounced.clear();
       if (arrived.length) {
         announce(arrived);
         if (currentView === 'watch') refreshWatch();

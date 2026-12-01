@@ -167,12 +167,28 @@ test('mergeToJpy: 円建てペアがある日はその終値、それより前�
 
 test('mergeToJpy: 円建ての足が欠けた日は、直前のドル円で USDT 建てから換算する', () => {
   const kline = (day, close) => [day * DAY * 1000, '0', '0', '0', String(close), '0', 0, '0'];
-  const usdt = [...Array.from({ length: 20 }, (_, i) => kline(i + 1, 100)), kline(21, 110)];
-  // 円建ては 20 日目まで（ドル円 150）。最新の 21 日目の足がまだ無い
-  const jpy = Array.from({ length: 20 }, (_, i) => kline(i + 1, 15000));
+  const usdt = [...Array.from({ length: 30 }, (_, i) => kline(i + 1, 100)), kline(31, 110)];
+  // 円建ては 30 日目まで。ドル円は 150 から始まり、最後の 5 日だけ 160。最新の 31 日目の足がまだ無い
+  const jpy = Array.from({ length: 30 }, (_, i) => kline(i + 1, i < 25 ? 15000 : 16000));
   const merged = mergeToJpy(usdt, jpy, () => 140);
-  assert.equal(Math.round(merged.closes[20]), 16500);
+  // 表のドル円（140 を水準合わせした 150）でも、最初に見たドル円（150）でもなく、直前の 160 を使う
+  assert.equal(Math.round(merged.closes[30]), 17600);
   assert.equal(merged.converted, true);
+
+  // 途中の日が欠けた場合も同じ。15 日目の足を抜くと、14 日目のドル円 150 で換算する
+  const holed = mergeToJpy(usdt.slice(0, 30), jpy.filter((k) => k[0] !== 15 * DAY * 1000), () => 140);
+  assert.equal(Math.round(holed.closes[14]), 15000);
+  assert.equal(holed.converted, false);
+});
+
+test('mergeToJpy: 水準合わせは最初の 30 日の中央値で行い、1 日だけの外れ値に引きずられない', () => {
+  const kline = (day, close) => [day * DAY * 1000, '0', '0', '0', String(close), '0', 0, '0'];
+  const usdt = Array.from({ length: 60 }, (_, i) => kline(i + 1, 100));
+  // 円建てペアは 11 日目に上場。使い始める最初の日（18 日目）だけ 2 割高く、あとはドル円 165 相当
+  const jpy = Array.from({ length: 50 }, (_, i) => kline(i + 11, i === 7 ? 19800 : 16500));
+  const merged = mergeToJpy(usdt, jpy, () => 150);
+  assert.equal(merged.closes[17], 19800); // ペアがある日は終値そのまま
+  assert.deepEqual(merged.closes.slice(0, 17).map(Math.round), Array(17).fill(16500));
 });
 
 test('mergeUsdHistory: 週次しかない期間を日足で置き換え、細かい期間は元のまま使う', () => {

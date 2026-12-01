@@ -211,3 +211,100 @@ export function evaluateSignals(closes, horizons = SIGNAL_HORIZONS) {
   });
   return { indicators, firstIndex, signals };
 }
+
+// ---------- 退避ルールの検証 ----------
+
+/** 売買1回あたりの手数料の想定（0.1%）。 */
+export const RULE_FEE = 0.001;
+
+/**
+ * 保有・退避を機械的に切り替えるルール。held(x) は各日の終値時点で「保有しているべきか」を返す。
+ * どれも当日までの値だけで決まる。
+ */
+export const RULES = [
+  { id: 'hold', label: 'ずっと保有（比較用）', held: (x) => x.closes.map(() => true) },
+  {
+    id: 'above_200',
+    label: '終値が200日線の上にある間だけ保有',
+    held: (x) => x.closes.map((close, i) => x.sma200[i] != null && close > x.sma200[i]),
+  },
+  {
+    id: 'golden_cross',
+    label: '50日線が200日線の上にある間だけ保有',
+    held: (x) => x.closes.map((_, i) => x.sma200[i] != null && x.sma50[i] > x.sma200[i]),
+  },
+  {
+    id: 'channel',
+    label: '20日高値の更新で買い、20日安値の更新で退避',
+    held: (x) => {
+      let holding = false;
+      return x.closes.map((close, i) => {
+        if (i >= 20 && close > x.previousHigh20[i]) holding = true;
+        else if (i >= 20 && close < x.previousLow20[i]) holding = false;
+        return holding;
+      });
+    },
+  },
+];
+
+/**
+ * ルールどおりに売買していた場合の成績。
+ * 終値で判断し、その終値で売買できたと仮定する（翌日の値動きから反映）。税金は含めない。
+ *
+ * @param {number[]} closes
+ * @param {boolean[]} held   各日の終値時点で保有しているか
+ * @param {number} firstIndex 検証を始める位置
+ * @returns {{multiple, annualReturn, maxDrawdown, exposure, switches, equity: number[]}}
+ *   equity[i] は firstIndex + i 日目の資産（開始時 1）
+ */
+export function backtestRule(closes, held, firstIndex, fee = RULE_FEE) {
+  const last = closes.length - 1;
+  const equity = [1];
+  let value = 1;
+  let peak = 1;
+  let maxDrawdown = 0;
+  let switches = 0;
+  let heldDays = 0;
+  for (let i = firstIndex; i < last; i += 1) {
+    // 前日と保有状態が変わった日に売買が発生する。開始日に保有していれば最初の買いも数える
+    if (held[i] !== (i > firstIndex ? held[i - 1] : false)) {
+      switches += 1;
+      value *= 1 - fee;
+    }
+    if (held[i]) {
+      value *= closes[i + 1] / closes[i];
+      heldDays += 1;
+    }
+    peak = Math.max(peak, value);
+    maxDrawdown = Math.min(maxDrawdown, value / peak - 1);
+    equity.push(value);
+  }
+  const days = last - firstIndex;
+  return {
+    multiple: value,
+    annualReturn: days > 0 ? value ** (365 / days) - 1 : 0,
+    maxDrawdown,
+    exposure: days > 0 ? heldDays / days : 0,
+    switches,
+    equity,
+  };
+}
+
+/**
+ * 各ルールの成績と現在の状態。
+ * @returns {{firstIndex, rules: {id, label, heldNow, streak, multiple, annualReturn, maxDrawdown, exposure, switches, equity}[]}}
+ *   streak は現在の状態（保有または退避）が続いている日数
+ */
+export function evaluateRules(closes) {
+  const indicators = buildIndicators(closes);
+  const last = closes.length - 1;
+  // 200日線が出そろってから始める
+  const firstIndex = Math.min(200, Math.max(0, last));
+  const rules = RULES.map((rule) => {
+    const held = rule.held(indicators);
+    let streak = 0;
+    while (streak <= last && held[last - streak] === held[last]) streak += 1;
+    return { id: rule.id, label: rule.label, heldNow: held[last], streak, ...backtestRule(closes, held, firstIndex) };
+  });
+  return { firstIndex, rules };
+}

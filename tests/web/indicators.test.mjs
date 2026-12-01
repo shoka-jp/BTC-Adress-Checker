@@ -117,3 +117,44 @@ test('mergeUsdHistory: 週次しかない期間を日足で置き換え、細か
   // Binance が取れなかったときは mempool の履歴だけ
   assert.deepEqual(mergeUsdHistory(mempool, [], 20 * DAY).values, [10, 999, 50, 51]);
 });
+
+test('backtestRule: ずっと保有なら値動きそのまま（最初の買い手数料だけ引かれる）', async () => {
+  const { backtestRule } = await import('../../docs/js/indicators.js');
+  const closes = [100, 110, 55, 110];
+  const result = backtestRule(closes, [true, true, true, true], 0, 0.01);
+  assert.ok(Math.abs(result.multiple - 1.1 * 0.99) < 1e-12);
+  assert.equal(result.switches, 1);
+  assert.equal(result.exposure, 1);
+  assert.ok(Math.abs(result.maxDrawdown + 0.5) < 1e-12);
+  assert.equal(result.equity.length, 4);
+});
+
+test('backtestRule: 退避中は値動きの影響を受けず、切り替えのたびに手数料がかかる', async () => {
+  const { backtestRule } = await import('../../docs/js/indicators.js');
+  // 2日目の終値で退避 → 暴落を避け、3日目の終値で戻る
+  const closes = [100, 120, 60, 90];
+  const result = backtestRule(closes, [true, false, true, true], 0, 0);
+  assert.ok(Math.abs(result.multiple - 1.2 * 1.5) < 1e-12);
+  assert.equal(result.switches, 3);
+  assert.ok(Math.abs(result.exposure - 2 / 3) < 1e-12);
+  assert.equal(result.maxDrawdown, 0);
+  // 判断はその日の終値まで。当日の値動きを先取りしない
+  const late = backtestRule(closes, [true, true, false, true], 0, 0);
+  assert.ok(Math.abs(late.multiple - 1.2 * 0.5 * 1) < 1e-12);
+});
+
+test('evaluateRules: 上げ相場のあと暴落する系列で、200日線ルールは下落を浅くする', async () => {
+  const { evaluateRules } = await import('../../docs/js/indicators.js');
+  const up = Array.from({ length: 600 }, (_, i) => 100 * 1.003 ** i);
+  const down = Array.from({ length: 300 }, (_, i) => up[599] * 0.995 ** (i + 1));
+  const { rules, firstIndex } = evaluateRules([...up, ...down]);
+  assert.equal(firstIndex, 200);
+  const byId = Object.fromEntries(rules.map((r) => [r.id, r]));
+  assert.equal(byId.hold.heldNow, true);
+  assert.equal(byId.above_200.heldNow, false);
+  assert.equal(byId.channel.heldNow, false);
+  assert.ok(byId.above_200.maxDrawdown > byId.hold.maxDrawdown);
+  assert.ok(byId.above_200.multiple > byId.hold.multiple);
+  assert.ok(byId.above_200.exposure < 1);
+  assert.equal(byId.hold.switches, 1);
+});

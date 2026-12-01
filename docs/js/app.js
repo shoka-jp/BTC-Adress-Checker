@@ -1,7 +1,7 @@
 import { api, EXPLORER, fetchAddressTxs } from './api.js';
 import { analyze, BEHAVIOR_LABELS, priceAt, txDelta, WEIGHTS } from './analyzer.js';
 import { formatDate, renderChart } from './chart.js';
-import { evaluateSignals, SIGNAL_HORIZONS } from './indicators.js';
+import { evaluateRules, evaluateSignals, RULE_FEE, SIGNAL_HORIZONS } from './indicators.js';
 import { ASSETS, getPriceIndex, loadDailySeries, refreshDailySeries, SOURCE_NOTE } from './market.js';
 import { holdingsCost, judgeTiming, MIN_FLOW_SATS, MIN_SAMPLE_DAYS, netFlowSince, timingReport, VERDICT_LABELS } from './signals.js';
 import {
@@ -71,7 +71,7 @@ const yen = (value) => `¥${number(value, value < 100 ? 2 : 0)}`;
 /** 軸の目盛り用の短い円表記（例: ¥978万、¥1.2億）。 */
 function yenShort(value) {
   if (value >= 1e8) return `¥${number(value / 1e8, 2)}億`;
-  if (value >= 1e4) return `¥${number(value / 1e4, value < 1e5 ? 1 : 0)}万`;
+  if (value >= 1e4) return `¥${number(value / 1e4, value < 1e6 ? 1 : 0)}万`;
   return yen(value);
 }
 const clock = (ts) => new Date(ts * 1000).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
@@ -1079,7 +1079,7 @@ async function showSignals() {
     try {
       if (entry) refreshDailySeries();
       const series = await loadDailySeries(asset);
-      entry = { series, evaluated: evaluateSignals(series.closes), loadedAt: Date.now() };
+      entry = { series, evaluated: evaluateSignals(series.closes), rules: evaluateRules(series.closes), loadedAt: Date.now() };
       signalsView.cache.set(asset, entry);
     } catch (err) {
       if (token === signalsView.token) setStatus(status, `${errorText(err)}。時間をおいて開き直してください`, true);
@@ -1107,7 +1107,62 @@ function signalRecord(signal, stat) {
   ];
 }
 
-function renderSignals(asset, { series, evaluated }) {
+const RULE_COLORS = { hold: 'var(--text)', above_200: 'var(--accent)', golden_cross: 'var(--series-out)', channel: 'var(--series-in)' };
+const times = (value) => `${number(value, value < 10 ? 2 : value < 100 ? 1 : 0)}倍`;
+
+function rulesPanel(days, { rules, firstIndex }, chart) {
+  const hold = rules.find((rule) => rule.id === 'hold');
+  return h(
+    'div',
+    { class: 'panel' },
+    h('h2', {}, '退避ルールに従っていた場合の成績', h('small', {}, `${formatDate(days[firstIndex])} に始めた場合`)),
+    h(
+      'div',
+      { class: 'scroll' },
+      h(
+        'table',
+        {},
+        h(
+          'thead',
+          {},
+          h('tr', {}, h('th', {}, 'ルール'), h('th', {}, 'いまの状態'), h('th', { class: 'num' }, '資産の倍率'), h('th', { class: 'num' }, '年率'), h('th', { class: 'num' }, '最大の下落'), h('th', { class: 'num' }, '保有していた日'), h('th', { class: 'num' }, '売買回数')),
+        ),
+        h(
+          'tbody',
+          {},
+          rules.map((rule) =>
+            h(
+              'tr',
+              {},
+              h('td', {}, h('i', { class: 'swatch', style: `background:${RULE_COLORS[rule.id]}` }), rule.label),
+              h(
+                'td',
+                {},
+                rule.id === 'hold'
+                  ? h('span', { class: 'muted' }, '—')
+                  : h('span', { class: `chip ${rule.heldNow ? 'verdict-good' : 'chip-strong'}` }, `${rule.heldNow ? '保有' : '退避'} ${rule.streak} 日目`),
+              ),
+              h('td', { class: 'num' }, times(rule.multiple)),
+              h('td', { class: `num ${signClass(rule.annualReturn)}` }, signedPct(rule.annualReturn)),
+              h('td', { class: 'num neg' }, signedPct(rule.maxDrawdown)),
+              h('td', { class: 'num' }, pct(rule.exposure)),
+              h('td', { class: 'num' }, number(rule.switches)),
+            ),
+          ),
+        ),
+      ),
+    ),
+    chart,
+    h(
+      'p',
+      { class: 'note' },
+      `終値で判断し、その終値で売買できたと仮定しています。手数料は1回あたり ${number(RULE_FEE * 100, 1)}% を引いていますが、税金は含めていません（売却のたびに利益が課税対象になるため、売買回数の多いルールほど実際の手取りは下がります）。`,
+      `この期間の「ずっと保有」は最大で ${signedPct(hold.maxDrawdown)} 下落しました。ルールは下落を浅くする代わりに、上昇の一部を取り逃がします。相場の大きな波は数回しか含まれておらず、今後も同じ結果になるとは限りません。`,
+    ),
+  );
+}
+
+function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
   signalsView.dispose?.();
   const { days, closes } = series;
   const { indicators: x, signals, firstIndex } = evaluated;
@@ -1205,6 +1260,8 @@ function renderSignals(asset, { series, evaluated }) {
   ];
 
   const chart = h('div', { class: 'chart' });
+  const equityChart = h('div', { class: 'chart' });
+  const equityPoints = (rule) => rule.equity.map((value, i) => [days[ruleResult.firstIndex + i], value]);
   const from = Math.max(0, last - CHART_DAYS);
   const points = (values) => days.map((day, i) => [day, values[i]]).slice(from).filter(([, v]) => v != null);
 
@@ -1224,6 +1281,7 @@ function renderSignals(asset, { series, evaluated }) {
       ),
       chart,
     ),
+    rulesPanel(days, ruleResult, equityChart),
     h(
       'div',
       { class: 'panel' },
@@ -1252,7 +1310,15 @@ function renderSignals(asset, { series, evaluated }) {
     ),
   );
 
-  signalsView.dispose = renderChart(chart, {
+  const [holdRule, ...exitRules] = ruleResult.rules;
+  const disposeEquity = renderChart(equityChart, {
+    series: equityPoints(holdRule),
+    seriesName: 'ずっと保有',
+    color: RULE_COLORS.hold,
+    format: times,
+    lines: exitRules.map((rule) => ({ name: rule.label, color: RULE_COLORS[rule.id], series: equityPoints(rule) })),
+  });
+  const disposePrice = renderChart(chart, {
     series: points(closes),
     seriesName: '終値',
     color: 'var(--text)',
@@ -1262,6 +1328,10 @@ function renderSignals(asset, { series, evaluated }) {
       { name: '200日線', color: 'var(--accent)', series: points(x.sma200) },
     ],
   });
+  signalsView.dispose = () => {
+    disposeEquity();
+    disposePrice();
+  };
 }
 
 // ---------- ルーティング ----------

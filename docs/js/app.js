@@ -1139,6 +1139,9 @@ function signalRecord(signal, stat) {
   return [
     h('span', { class: signClass(stat.mean) }, signedPct(stat.mean)),
     h('span', { class: 'muted' }, `（全日 ${signedPct(stat.baselineMean)}）`),
+    // 平均は急騰した時期に引っ張られるので、中央値と上昇した割合も並べる
+    h('span', { class: 'sub' }, `中央値 ${signedPct(stat.median)}（全日 ${signedPct(stat.baselineMedian)}）`),
+    h('span', { class: 'sub' }, `上昇した割合 ${pct(stat.winRate)}（全日 ${pct(stat.baselineWinRate)}）`),
     h('span', { class: 'sub' }, h('span', { class: `chip verdict-${verdict}` }, VERDICT_LABELS[verdict])),
   ];
 }
@@ -1408,7 +1411,7 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
           h(
             'thead',
             {},
-            h('tr', {}, h('th', {}, '兆候'), h('th', {}, '現在'), h('th', { class: 'num' }, '該当日数'), ...SIGNAL_HORIZONS.map((horizon) => h('th', {}, `${horizon}日後の平均騰落率`))),
+            h('tr', {}, h('th', {}, '兆候'), h('th', {}, '現在'), h('th', { class: 'num' }, '該当日数'), ...SIGNAL_HORIZONS.map((horizon) => h('th', {}, `${horizon}日後の騰落率（平均）`))),
           ),
           h('tbody', {}, tableRows('buy'), tableRows('exit')),
         ),
@@ -1418,6 +1421,7 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
         { class: 'note' },
         '実績は、その兆候が出ていた日の騰落率を全日の平均と比べたものです。判定は「該当日をまとめて前後にずらした場合」との比較で、相場全体が上がっていた時期にたまたま出ていただけの兆候は評価が下がります。',
         `${signals.length} 個の兆候を ${SIGNAL_HORIZONS.length} つの期間で調べているので、意味のない兆候でも 3〜4 個に 1 個はどちらかの期間で「やや良い」以上になります。上の「実績がはっきりしている」は両方の期間で上位 10% に入るものだけを数えており、偶然で当てはまるのは 2〜4% です。`,
+        '判定は平均の騰落率にもとづきます。平均と中央値が大きく食い違う兆候は、少数の急騰・急落が平均を動かしています（例: 「過熱」のあとは、平均では大きく上がっていても、中央値ではほぼ横ばいです）。ふだんの結果は中央値と「上昇した割合」、まれな大きな動きまで含めた結果は平均で見てください。',
         '「200日線の上／下」「ゴールデンクロス／デッドクロス」「90日前より高い／安い」は同じ情報の裏表なので、片方に実績があればもう片方にも実績が出ます。出来高は USDT 建ての売買代金です。1 日分がそろわないと比べられないので、「出来高を伴う」兆候だけは確定した前日までで判定しています。',
         '過去に当たっていた兆候が今後も当たるとは限りません。売買の判断はご自身の責任で行ってください。',
       ),

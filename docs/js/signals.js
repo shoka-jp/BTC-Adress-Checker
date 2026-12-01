@@ -76,16 +76,17 @@ function forwardReturn(priceIndex, day, horizon) {
  *
  * @param {number[]} baseline 期間内の各日の騰落率（日付順）
  * @param {number[]} indexes  対象日の baseline 上の位置
- * @returns {{horizon, n, mean, median, winRate, baselineMean, baselineWinRate, percentile}}
+ * @returns {{horizon, n, mean, median, winRate, baselineMean, baselineMedian, baselineWinRate, percentile}}
  */
 export function compareToBaseline(baseline, indexes, horizon) {
   const length = baseline.length;
   const picked = [...new Set(indexes)].filter((i) => i >= 0 && i < length);
   const returns = picked.map((i) => baseline[i]);
 
-  const stat = { horizon, n: returns.length, mean: null, median: null, winRate: null, baselineMean: null, baselineWinRate: null, percentile: null };
+  const stat = { horizon, n: returns.length, mean: null, median: null, winRate: null, baselineMean: null, baselineMedian: null, baselineWinRate: null, percentile: null };
   if (length) {
     stat.baselineMean = mean(baseline);
+    stat.baselineMedian = median(baseline);
     stat.baselineWinRate = baseline.filter((r) => r > 0).length / length;
   }
   if (!returns.length) return stat;

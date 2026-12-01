@@ -60,6 +60,7 @@ test('forwardStats: 一定率で上がる相場では、どの日もベースラ
   assert.equal(week.n, 2);
   assert.ok(Math.abs(week.mean - (1.01 ** 7 - 1)) < 1e-9);
   assert.ok(Math.abs(week.mean - week.baselineMean) < 1e-9);
+  assert.ok(Math.abs(week.median - week.baselineMedian) < 1e-9);
   assert.equal(week.winRate, 1);
   assert.equal(week.percentile, null); // 20 日未満は判定しない
 });

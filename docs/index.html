@@ -4,14 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BTC クジラ観測</title>
-  <meta name="description" content="ビットコインの大口送金・大口アドレスをブラウザだけで観測し、アドレスの売買の上手さを推定するツール">
+  <meta name="description" content="BTC/JPY・BNB/JPY の買い寄り・退避寄りの兆候と、ビットコインの大口送金・大口アドレスをブラウザだけで観測するツール">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐋</text></svg>">
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
   <header class="site-header">
-    <a class="brand" href="#/whales">🐋 BTC クジラ観測</a>
+    <a class="brand" href="#/signals">🐋 BTC クジラ観測</a>
     <nav class="tabs" aria-label="画面切り替え">
+      <a href="#/signals" data-view="signals">兆候</a>
       <a href="#/whales" data-view="whales">大口送金</a>
       <a href="#/watch" data-view="watch">ウォッチリスト</a>
       <a href="#/analyze" data-view="analyze">アドレス分析</a>
@@ -20,6 +21,14 @@
   </header>
 
   <main>
+    <section id="view-signals" hidden>
+      <div class="toolbar">
+        <div class="segmented" id="sig-assets" role="group" aria-label="銘柄"></div>
+        <span class="status" id="sig-status" aria-live="polite"></span>
+      </div>
+      <div id="sig-result"></div>
+    </section>
+
     <section id="view-whales" hidden>
       <div class="tiles" id="whale-tiles"></div>
       <div class="toolbar">

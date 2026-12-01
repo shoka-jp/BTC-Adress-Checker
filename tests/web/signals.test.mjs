@@ -102,9 +102,9 @@ test('forwardStats: 上昇相場の時期に固まって買っただけなら「
 
 test('forwardStats: 期間のほとんどの日で動いているなら判定しない', () => {
   const index = pricesFrom(200, (n) => 100 + n);
-  const most = Array.from({ length: 80 }, (_, i) => day(i));
+  const most = Array.from({ length: 110 }, (_, i) => day(i));
   const [stat] = forwardStats(most, index, { startTs: day(0), endTs: day(120), horizons: [7] });
-  assert.equal(stat.n, 80);
+  assert.equal(stat.n, 110);
   assert.equal(stat.percentile, null);
 });
 

@@ -1,7 +1,5 @@
 // mempool.space 公開 API のクライアント。CORS が許可されているのでブラウザから直接呼べる。
 
-import { buildPriceIndex } from './analyzer.js';
-
 export const API_BASE = 'https://mempool.space/api';
 export const EXPLORER = 'https://mempool.space';
 
@@ -33,16 +31,16 @@ const release = () => {
 };
 
 /** GET して JSON（text: true なら文字列）を返す。429 と 5xx・通信断は間隔を空けて再試行する。 */
-export async function api(path, { text = false, signal, retries = 4 } = {}) {
+export async function request(url, { text = false, signal, retries = 4 } = {}) {
   await acquire();
   try {
     for (let attempt = 0; ; attempt += 1) {
       let res;
       try {
-        res = await fetch(API_BASE + path, { signal });
+        res = await fetch(url, { signal });
       } catch (err) {
         if (signal?.aborted) throw err;
-        if (attempt >= retries) throw new ApiError(0, 'mempool.space に接続できませんでした');
+        if (attempt >= retries) throw new ApiError(0, `${new URL(url).host} に接続できませんでした`);
         await sleep(1000 * (attempt + 1));
         continue;
       }
@@ -59,17 +57,8 @@ export async function api(path, { text = false, signal, retries = 4 } = {}) {
   }
 }
 
-let priceIndexPromise = null;
-/** 全期間の BTC/USD 価格索引。約1MBあるので初回だけ取得して使い回す。 */
-export function getPriceIndex() {
-  priceIndexPromise ??= api('/v1/historical-price?currency=USD')
-    .then((data) => buildPriceIndex(data.prices))
-    .catch((err) => {
-      priceIndexPromise = null;
-      throw err;
-    });
-  return priceIndexPromise;
-}
+/** mempool.space の API を呼ぶ。 */
+export const api = (path, options) => request(API_BASE + path, options);
 
 /**
  * アドレスの確定済み取引を新しい順に取得する。

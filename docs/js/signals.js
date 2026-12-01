@@ -10,6 +10,8 @@ const NOON = DAY / 2;
 export const HORIZONS = [7, 30, 90];
 /** これ未満の日数では平均が偶然に左右されすぎるので、判定を出さない。 */
 export const MIN_SAMPLE_DAYS = 20;
+/** 対象日が期間に占める割合がこれを超えたら、判定を出さない。 */
+export const MAX_COVERAGE = 0.8;
 
 const dayOf = (ts) => Math.floor(ts / DAY) * DAY;
 const mean = (values) => values.reduce((a, b) => a + b, 0) / values.length;
@@ -66,13 +68,46 @@ function forwardReturn(priceIndex, day, horizon) {
  * percentile は「対象日をまとめて同じ日数だけ前後にずらしたとき、その平均が実際の平均より
  * 低くなる割合」。ずらし方は期間内で取りうるすべて（末尾を越えたら先頭に回す）を試す。
  * 日を1つずつランダムに選び直す方法と違い、対象日が特定の時期に固まっていることを保ったまま
- * 比べるので、「たまたま上昇相場の時期に動いていただけ」を偶然の側に数えられる。
+ * 比べるので、「たまたま上昇相場の時期に該当していただけ」を偶然の側に数えられる。
  *
- * @param {number[]} days 対象日（UTC 0時の UNIX 秒）
- * @returns {{horizon, n, mean, median, winRate, baselineMean, baselineWinRate, percentile}[]}
+ * @param {number[]} baseline 期間内の各日の騰落率（日付順）
+ * @param {number[]} indexes  対象日の baseline 上の位置
+ * @returns {{horizon, n, mean, median, winRate, baselineMean, baselineWinRate, percentile}}
+ */
+export function compareToBaseline(baseline, indexes, horizon) {
+  const length = baseline.length;
+  const picked = [...new Set(indexes)].filter((i) => i >= 0 && i < length);
+  const returns = picked.map((i) => baseline[i]);
+
+  const stat = { horizon, n: returns.length, mean: null, median: null, winRate: null, baselineMean: null, baselineWinRate: null, percentile: null };
+  if (length) {
+    stat.baselineMean = mean(baseline);
+    stat.baselineWinRate = baseline.filter((r) => r > 0).length / length;
+  }
+  if (!returns.length) return stat;
+  stat.mean = mean(returns);
+  stat.median = median(returns);
+  stat.winRate = returns.filter((r) => r > 0).length / returns.length;
+
+  // 対象日が期間の大半を占めると、ずらしてもほぼ同じ日を見ることになり比較にならない
+  if (returns.length >= MIN_SAMPLE_DAYS && returns.length <= length * MAX_COVERAGE) {
+    let below = 0;
+    for (let shift = 1; shift < length; shift += 1) {
+      let sum = 0;
+      for (const i of picked) sum += baseline[(i + shift) % length];
+      if (sum / picked.length < stat.mean) below += 1;
+    }
+    stat.percentile = below / (length - 1);
+  }
+  return stat;
+}
+
+/**
+ * アドレスが動いた日（UTC 0時の UNIX 秒）について、その後の騰落率をベースラインと比べる。
  */
 export function forwardStats(days, priceIndex, { startTs, endTs, horizons = HORIZONS }) {
   const firstDay = dayOf(startTs);
+  const indexes = days.map((day) => Math.round((day - firstDay) / DAY));
   return horizons.map((horizon) => {
     // baseline[i] = firstDay から i 日目の騰落率。先の価格がまだ無い日で打ち切る
     const baseline = [];
@@ -81,31 +116,7 @@ export function forwardStats(days, priceIndex, { startTs, endTs, horizons = HORI
       if (r == null) break;
       baseline.push(r);
     }
-    const length = baseline.length;
-    const indexes = [...new Set(days.map((day) => Math.round((day - firstDay) / DAY)))].filter((i) => i >= 0 && i < length);
-    const returns = indexes.map((i) => baseline[i]);
-
-    const stat = { horizon, n: returns.length, mean: null, median: null, winRate: null, baselineMean: null, baselineWinRate: null, percentile: null };
-    if (length) {
-      stat.baselineMean = mean(baseline);
-      stat.baselineWinRate = baseline.filter((r) => r > 0).length / length;
-    }
-    if (!returns.length) return stat;
-    stat.mean = mean(returns);
-    stat.median = median(returns);
-    stat.winRate = returns.filter((r) => r > 0).length / returns.length;
-
-    // 期間が対象日数の2倍に満たないと、ずらしても同じ日ばかりを見ることになり比較にならない
-    if (returns.length >= MIN_SAMPLE_DAYS && length >= returns.length * 2) {
-      let below = 0;
-      for (let shift = 1; shift < length; shift += 1) {
-        let sum = 0;
-        for (const i of indexes) sum += baseline[(i + shift) % length];
-        if (sum / indexes.length < stat.mean) below += 1;
-      }
-      stat.percentile = below / (length - 1);
-    }
-    return stat;
+    return compareToBaseline(baseline, indexes, horizon);
   });
 }
 

@@ -1,0 +1,213 @@
+// 日足の終値から「買い寄り・退避寄りの兆候」を作り、その兆候が過去に当たっていたかを検証する。
+// DOM・ネットワーク非依存。配列はすべて日付昇順で、値が定まらない位置は null。
+
+import { compareToBaseline } from './signals.js';
+
+/** 検証を始めるまでに必要な日数。「過去の分布の中での位置」を出すのに1年分を使う。 */
+export const WARMUP_DAYS = 365;
+export const SIGNAL_HORIZONS = [30, 90];
+
+export function sma(values, window) {
+  const out = new Array(values.length).fill(null);
+  let sum = 0;
+  for (let i = 0; i < values.length; i += 1) {
+    sum += values[i];
+    if (i >= window) sum -= values[i - window];
+    if (i >= window - 1) out[i] = sum / window;
+  }
+  return out;
+}
+
+/** Wilder の RSI。 */
+export function rsi(values, period = 14) {
+  const out = new Array(values.length).fill(null);
+  let gain = 0;
+  let loss = 0;
+  for (let i = 1; i < values.length; i += 1) {
+    const change = values[i] - values[i - 1];
+    const up = Math.max(change, 0);
+    const down = Math.max(-change, 0);
+    if (i <= period) {
+      gain += up / period;
+      loss += down / period;
+    } else {
+      gain = (gain * (period - 1) + up) / period;
+      loss = (loss * (period - 1) + down) / period;
+    }
+    if (i >= period) out[i] = loss === 0 ? 100 : 100 - 100 / (1 + gain / loss);
+  }
+  return out;
+}
+
+/** 当日を含む直近 window 日の最大（pick = Math.min なら最小）。window に満たない序盤は、ある分だけで出す。 */
+export function rolling(values, window, pick = Math.max) {
+  return values.map((_, i) => pick(...values.slice(Math.max(0, i - window + 1), i + 1)));
+}
+
+/**
+ * その日までの値の中で、当日の値が下から何割の位置にあるか（0〜1）。
+ * 当日より後の値は使わないので、検証で未来の情報を覗かない。
+ */
+export function expandingRank(values, minHistory = WARMUP_DAYS) {
+  const out = new Array(values.length).fill(null);
+  const seen = [];
+  for (let i = 0; i < values.length; i += 1) {
+    const value = values[i];
+    if (value == null) continue;
+    if (seen.length >= minHistory) {
+      let below = 0;
+      for (const past of seen) if (past < value) below += 1;
+      out[i] = below / seen.length;
+    }
+    seen.push(value);
+  }
+  return out;
+}
+
+export function buildIndicators(closes) {
+  const sma50 = sma(closes, 50);
+  const sma200 = sma(closes, 200);
+  const ratio200 = closes.map((close, i) => (sma200[i] ? close / sma200[i] : null));
+  const high365 = rolling(closes, 365);
+  const drawdown = closes.map((close, i) => close / high365[i] - 1);
+  // 「更新」は前日までの 20 日と比べる
+  const previousHigh20 = [null, ...rolling(closes, 20).slice(0, -1)];
+  const previousLow20 = [null, ...rolling(closes, 20, Math.min).slice(0, -1)];
+  return {
+    closes,
+    sma50,
+    sma200,
+    ratio200,
+    ratioRank: expandingRank(ratio200),
+    drawdown,
+    drawdownRank: expandingRank(drawdown),
+    rsi14: rsi(closes, 14),
+    previousHigh20,
+    previousLow20,
+  };
+}
+
+/**
+ * 兆候の定義。side が buy なら「その後に上がる」ほど、exit なら「その後に下がる」ほど当たり。
+ * test は必要な指標がまだ無い日には false を返す。
+ */
+export const SIGNALS = [
+  {
+    id: 'above_200',
+    side: 'buy',
+    label: '200日線の上にある',
+    hint: '長期の上昇トレンド',
+    test: (x, i) => x.sma200[i] != null && x.closes[i] > x.sma200[i],
+  },
+  {
+    id: 'golden_cross',
+    side: 'buy',
+    label: '50日線が200日線の上（ゴールデンクロス中）',
+    hint: '中期の勢いが長期を上回っている',
+    test: (x, i) => x.sma200[i] != null && x.sma50[i] > x.sma200[i],
+  },
+  {
+    id: 'breakout_up',
+    side: 'buy',
+    label: '20日高値を更新',
+    hint: '直近の値幅を上に抜けた',
+    test: (x, i) => i >= 20 && x.closes[i] > x.previousHigh20[i],
+  },
+  {
+    id: 'cheap',
+    side: 'buy',
+    label: '200日線に対して割安（過去の下位20%）',
+    hint: '長期平均からの下振れが大きい',
+    test: (x, i) => x.ratioRank[i] != null && x.ratioRank[i] <= 0.2,
+  },
+  {
+    id: 'deep_drawdown',
+    side: 'buy',
+    label: '1年高値からの下落が深い（過去の下位20%）',
+    hint: '大きく売られたあとの水準',
+    test: (x, i) => x.drawdownRank[i] != null && x.drawdownRank[i] <= 0.2,
+  },
+  {
+    id: 'oversold',
+    side: 'buy',
+    label: '売られすぎ（RSI 30未満）',
+    hint: '短期的に下げが続いた',
+    test: (x, i) => x.rsi14[i] != null && x.rsi14[i] < 30,
+  },
+  {
+    id: 'below_200',
+    side: 'exit',
+    label: '200日線の下にある',
+    hint: '長期の下降トレンド',
+    test: (x, i) => x.sma200[i] != null && x.closes[i] < x.sma200[i],
+  },
+  {
+    id: 'dead_cross',
+    side: 'exit',
+    label: '50日線が200日線の下（デッドクロス中）',
+    hint: '中期の勢いが長期を下回っている',
+    test: (x, i) => x.sma200[i] != null && x.sma50[i] < x.sma200[i],
+  },
+  {
+    id: 'breakdown',
+    side: 'exit',
+    label: '20日安値を更新',
+    hint: '直近の値幅を下に抜けた',
+    test: (x, i) => i >= 20 && x.closes[i] < x.previousLow20[i],
+  },
+  {
+    id: 'overheated',
+    side: 'exit',
+    label: '200日線に対して過熱（過去の上位20%）',
+    hint: '長期平均からの上振れが大きい',
+    test: (x, i) => x.ratioRank[i] != null && x.ratioRank[i] >= 0.8,
+  },
+  {
+    id: 'overbought',
+    side: 'exit',
+    label: '買われすぎ（RSI 70超）',
+    hint: '短期的に上げが続いた',
+    test: (x, i) => x.rsi14[i] != null && x.rsi14[i] > 70,
+  },
+];
+
+/**
+ * 終値の系列について、各兆候の現在の点灯状況と過去の実績を出す。
+ * 実績は「その兆候が出ていた日」の horizon 日後の騰落率を、全日の平均と比べたもの。
+ *
+ * @param {number[]} closes 日足の終値（最後の要素が最新。当日の途中経過でもよい）
+ * @returns {{indicators, firstIndex, signals: {id, side, label, hint, active, streak, days, stats}[]}}
+ *   streak は現在の状態（点灯または消灯）が続いている日数
+ */
+export function evaluateSignals(closes, horizons = SIGNAL_HORIZONS) {
+  const indicators = buildIndicators(closes);
+  const last = closes.length - 1;
+  // 過去の分布を使う指標が出そろう位置から検証する
+  const firstIndex = Math.min(WARMUP_DAYS + 200, Math.max(0, last));
+
+  const signals = SIGNALS.map((signal) => {
+    const on = closes.map((_, i) => signal.test(indicators, i));
+    // 現在の状態（点灯 or 消灯）が何日続いているか
+    let streak = 0;
+    while (streak <= last && on[last - streak] === on[last]) streak += 1;
+
+    const stats = horizons.map((horizon) => {
+      const baseline = [];
+      for (let i = firstIndex; i + horizon <= last; i += 1) baseline.push(closes[i + horizon] / closes[i] - 1);
+      const indexes = [];
+      for (let i = firstIndex; i + horizon <= last; i += 1) if (on[i]) indexes.push(i - firstIndex);
+      return compareToBaseline(baseline, indexes, horizon);
+    });
+    return {
+      id: signal.id,
+      side: signal.side,
+      label: signal.label,
+      hint: signal.hint,
+      active: on[last] === true,
+      streak,
+      days: on.slice(firstIndex).filter(Boolean).length,
+      stats,
+    };
+  });
+  return { indicators, firstIndex, signals };
+}

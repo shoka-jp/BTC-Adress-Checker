@@ -1,6 +1,8 @@
-import { api, EXPLORER, fetchAddressTxs, getPriceIndex } from './api.js';
+import { api, EXPLORER, fetchAddressTxs } from './api.js';
 import { analyze, BEHAVIOR_LABELS, priceAt, txDelta, WEIGHTS } from './analyzer.js';
 import { formatDate, renderChart } from './chart.js';
+import { evaluateSignals, SIGNAL_HORIZONS } from './indicators.js';
+import { ASSETS, getPriceIndex, loadDailySeries, refreshDailySeries, SOURCE_NOTE } from './market.js';
 import { holdingsCost, judgeTiming, MIN_FLOW_SATS, MIN_SAMPLE_DAYS, netFlowSince, timingReport, VERDICT_LABELS } from './signals.js';
 import {
   CATEGORY_LABELS,
@@ -64,6 +66,13 @@ function usd(value) {
   if (abs >= 1e9) return `$${number(value / 1e9, 2)}B`;
   if (abs >= 1e6) return `$${number(value / 1e6, 1)}M`;
   return `$${number(value, abs < 10 ? 2 : 0)}`;
+}
+const yen = (value) => `¥${number(value, value < 100 ? 2 : 0)}`;
+/** 軸の目盛り用の短い円表記（例: ¥978万、¥1.2億）。 */
+function yenShort(value) {
+  if (value >= 1e8) return `¥${number(value / 1e8, 2)}億`;
+  if (value >= 1e4) return `¥${number(value / 1e4, value < 1e5 ? 1 : 0)}万`;
+  return yen(value);
 }
 const clock = (ts) => new Date(ts * 1000).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
 const dateTime = (ts) => `${formatDate(ts)} ${new Date(ts * 1000).toISOString().slice(11, 16)}`;
@@ -1033,6 +1042,228 @@ function initAnalyze() {
   });
 }
 
+// ---------- 兆候画面 ----------
+
+const SERIES_TTL_MS = 10 * 60_000;
+const CHART_DAYS = 3 * 365;
+const SIDE_LABELS = { buy: '買い寄りの兆候', exit: '退避寄りの兆候' };
+/** judgeTiming は「増えた日 / 減った日」で向きを決めるので、兆候の向きをそれに対応させる。 */
+const SIDE_TO_TIMING = { buy: 'accumulation', exit: 'distribution' };
+
+const signalsView = {
+  asset: store.get('asset', 'BTCJPY'),
+  cache: new Map(), // asset -> {series, evaluated, loadedAt}
+  dispose: null,
+  token: 0,
+};
+
+const verdictOf = (signal, stat) => judgeTiming(SIDE_TO_TIMING[signal.side], stat);
+const isGood = (verdict) => verdict === 'good' || verdict === 'strong_good';
+const isBad = (verdict) => verdict === 'bad' || verdict === 'strong_bad';
+/** その兆候が、どれかの期間で過去に当たっていたか。 */
+const hasTrackRecord = (signal) => signal.stats.some((stat) => isGood(verdictOf(signal, stat)));
+
+async function showSignals() {
+  const asset = signalsView.asset;
+  const token = ++signalsView.token;
+  const status = $('#sig-status');
+  $('#sig-assets').replaceChildren(
+    ...Object.entries(ASSETS).map(([key, { label }]) =>
+      h('button', { type: 'button', 'aria-pressed': String(key === asset), onclick: () => selectAsset(key) }, label),
+    ),
+  );
+
+  let entry = signalsView.cache.get(asset);
+  if (!entry || Date.now() - entry.loadedAt > SERIES_TTL_MS) {
+    setStatus(status, '価格履歴を取得中…');
+    try {
+      if (entry) refreshDailySeries();
+      const series = await loadDailySeries(asset);
+      entry = { series, evaluated: evaluateSignals(series.closes), loadedAt: Date.now() };
+      signalsView.cache.set(asset, entry);
+    } catch (err) {
+      if (token === signalsView.token) setStatus(status, `${errorText(err)}。時間をおいて開き直してください`, true);
+      return;
+    }
+  }
+  if (token !== signalsView.token) return;
+  setStatus(status, `${clock(entry.loadedAt / 1000)} 時点`);
+  renderSignals(asset, entry);
+}
+
+function selectAsset(asset) {
+  signalsView.asset = asset;
+  store.set('asset', asset);
+  location.hash = `#/signals?asset=${asset}`;
+}
+
+function signalRecord(signal, stat) {
+  if (stat.mean == null) return h('span', { class: 'muted' }, '該当なし');
+  const verdict = verdictOf(signal, stat);
+  return [
+    h('span', { class: signClass(stat.mean) }, signedPct(stat.mean)),
+    h('span', { class: 'muted' }, `（全日 ${signedPct(stat.baselineMean)}）`),
+    h('span', { class: 'sub' }, h('span', { class: `chip verdict-${verdict}` }, VERDICT_LABELS[verdict])),
+  ];
+}
+
+function renderSignals(asset, { series, evaluated }) {
+  signalsView.dispose?.();
+  const { days, closes } = series;
+  const { indicators: x, signals, firstIndex } = evaluated;
+  const last = closes.length - 1;
+  const { label } = ASSETS[asset];
+
+  const tile = (key, value, sub) =>
+    h('div', { class: 'tile' }, h('div', { class: 'k' }, key), h('div', { class: 'v' }, value), h('div', { class: 's' }, sub ?? ' '));
+  const rankText = (rank) => (rank != null ? `過去の下から ${number(rank * 100, 0)}% の位置` : null);
+  const dayChange = closes[last] / closes[last - 1] - 1;
+  const tiles = h(
+    'div',
+    { class: 'tiles' },
+    tile(`${label} 現在値`, yen(closes[last]), h('span', { class: signClass(dayChange) }, `前日終値比 ${signedPct(dayChange)}`)),
+    tile('200日線との差', x.ratio200[last] != null ? signedPct(x.ratio200[last] - 1) : '—', rankText(x.ratioRank[last])),
+    tile('1年高値からの下落', signedPct(x.drawdown[last]), rankText(x.drawdownRank[last])),
+    tile('RSI（14日）', x.rsi14[last] != null ? number(x.rsi14[last], 0) : '—', '30未満で売られすぎ・70超で買われすぎ'),
+  );
+
+  const active = (side) => signals.filter((signal) => signal.side === side && signal.active);
+  const activeList = (side) => {
+    const list = active(side);
+    return h(
+      'div',
+      {},
+      h('h3', {}, `${SIDE_LABELS[side]}（${list.length} 件点灯）`),
+      list.length
+        ? list.map((signal) => {
+            const proven = hasTrackRecord(signal);
+            const contrary = signal.stats.every((stat) => isBad(verdictOf(signal, stat)));
+            return h(
+              'div',
+              { class: `sign ${proven ? 'sign-proven' : ''}` },
+              h('div', {}, h('b', {}, signal.label), h('span', { class: 'muted' }, ` ${signal.streak} 日連続`)),
+              h(
+                'div',
+                { class: 'sub' },
+                signal.hint,
+                ' ・ ',
+                proven ? '過去はこの兆候のあと、期待どおりに動く傾向があった' : contrary ? '過去はこの兆候と逆に動くことが多かった' : '過去の実績では、はっきりした差は見られない',
+              ),
+            );
+          })
+        : h('p', { class: 'muted' }, '点灯している兆候はありません'),
+    );
+  };
+
+  // 直近で状態が変わった兆候。変わり目が「兆候をつかむ」うえでいちばん見たいところ
+  const RECENT_DAYS = 14;
+  const changes = signals.filter((signal) => signal.streak <= RECENT_DAYS).sort((a, b) => a.streak - b.streak);
+  const recent = h(
+    'div',
+    {},
+    h('h3', {}, `直近 ${RECENT_DAYS} 日の変化`),
+    changes.length
+      ? h(
+          'ul',
+          { class: 'changes' },
+          changes.map((signal) =>
+            h(
+              'li',
+              {},
+              h('span', { class: 'muted' }, `${formatDate(days[last - signal.streak + 1])}（${signal.streak === 1 ? '本日' : `${signal.streak - 1} 日前`}） `),
+              h('span', { class: 'chip' }, signal.side === 'buy' ? '買い寄り' : '退避寄り'),
+              ` ${signal.label} が`,
+              h('b', {}, signal.active ? '点灯' : '消灯'),
+            ),
+          ),
+        )
+      : h('p', { class: 'muted' }, '状態の変わった兆候はありません'),
+  );
+
+  const provenCount = (side) => active(side).filter(hasTrackRecord).length;
+  const summary = h(
+    'p',
+    {},
+    `買い寄りの兆候が ${active('buy').length} 件（うち過去に実績のあるもの ${provenCount('buy')} 件）、`,
+    `退避寄りの兆候が ${active('exit').length} 件（同 ${provenCount('exit')} 件）点灯しています。`,
+  );
+
+  const tableRows = (side) => [
+    h('tr', { class: 'group' }, h('th', { colspan: 5 }, SIDE_LABELS[side], h('span', { class: 'sub' }, side === 'buy' ? 'その後の騰落率が全日平均より高ければ当たり' : 'その後の騰落率が全日平均より低ければ当たり'))),
+    ...signals
+      .filter((signal) => signal.side === side)
+      .map((signal) =>
+        h(
+          'tr',
+          { class: signal.active ? 'watched' : null },
+          h('td', {}, signal.label, h('span', { class: 'sub' }, signal.hint)),
+          h('td', {}, signal.active ? h('span', { class: 'chip chip-strong' }, `点灯 ${signal.streak} 日目`) : h('span', { class: 'muted' }, '—')),
+          h('td', { class: 'num' }, number(signal.days)),
+          ...signal.stats.map((stat) => h('td', {}, signalRecord(signal, stat))),
+        ),
+      ),
+  ];
+
+  const chart = h('div', { class: 'chart' });
+  const from = Math.max(0, last - CHART_DAYS);
+  const points = (values) => days.map((day, i) => [day, values[i]]).slice(from).filter(([, v]) => v != null);
+
+  $('#sig-result').replaceChildren(
+    tiles,
+    h('div', { class: 'panel' }, h('h2', {}, 'いま出ている兆候', h('small', {}, '日足の終値で判定（本日分は途中経過）')), summary, h('div', { class: 'grid-2' }, activeList('buy'), activeList('exit')), recent),
+    h(
+      'div',
+      { class: 'panel' },
+      h('h2', {}, `${label} と移動平均`, h('small', {}, '直近3年')),
+      h(
+        'div',
+        { class: 'legend' },
+        h('span', {}, h('i', { class: 'line', style: 'background:var(--text)' }), '終値'),
+        h('span', {}, h('i', { class: 'line', style: 'background:var(--series-out)' }), '50日線'),
+        h('span', {}, h('i', { class: 'line', style: 'background:var(--accent)' }), '200日線'),
+      ),
+      chart,
+    ),
+    h(
+      'div',
+      { class: 'panel' },
+      h('h2', {}, '兆候の一覧と過去の実績', h('small', {}, `${formatDate(days[firstIndex])} 以降の ${number(last - firstIndex)} 日で検証`)),
+      h(
+        'div',
+        { class: 'scroll' },
+        h(
+          'table',
+          {},
+          h(
+            'thead',
+            {},
+            h('tr', {}, h('th', {}, '兆候'), h('th', {}, '現在'), h('th', { class: 'num' }, '該当日数'), ...SIGNAL_HORIZONS.map((horizon) => h('th', {}, `${horizon}日後の平均騰落率`))),
+          ),
+          h('tbody', {}, tableRows('buy'), tableRows('exit')),
+        ),
+      ),
+      h(
+        'p',
+        { class: 'note' },
+        '実績は、その兆候が出ていた日の騰落率を全日の平均と比べたものです。判定は「該当日をまとめて前後にずらした場合」との比較で、相場全体が上がっていた時期にたまたま出ていただけの兆候は「差は見られない」になります。',
+        '過去に当たっていた兆候が今後も当たるとは限りません。売買の判断はご自身の責任で行ってください。',
+      ),
+      h('p', { class: 'note' }, `データ: ${SOURCE_NOTE}（${label} は ${ASSETS[asset].listed}〜）`),
+    ),
+  );
+
+  signalsView.dispose = renderChart(chart, {
+    series: points(closes),
+    seriesName: '終値',
+    color: 'var(--text)',
+    format: yenShort,
+    lines: [
+      { name: '50日線', color: 'var(--series-out)', series: points(x.sma50) },
+      { name: '200日線', color: 'var(--accent)', series: points(x.sma200) },
+    ],
+  });
+}
+
 // ---------- ルーティング ----------
 
 let currentView = null;
@@ -1040,14 +1271,18 @@ let currentView = null;
 function route() {
   const [path, query = ''] = location.hash.slice(1).split('?');
   const params = new URLSearchParams(query);
-  currentView = { '/watch': 'watch', '/analyze': 'analyze' }[path] ?? 'whales';
+  currentView = { '/whales': 'whales', '/watch': 'watch', '/analyze': 'analyze' }[path] ?? 'signals';
 
-  for (const view of ['whales', 'watch', 'analyze']) $(`#view-${view}`).hidden = view !== currentView;
+  for (const view of ['signals', 'whales', 'watch', 'analyze']) $(`#view-${view}`).hidden = view !== currentView;
   for (const link of document.querySelectorAll('.tabs a')) {
     if (link.dataset.view === currentView) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
 
+  if (currentView === 'signals') {
+    if (ASSETS[params.get('asset')]) signalsView.asset = params.get('asset');
+    showSignals();
+  }
   if (currentView === 'whales') renderFeed();
   if (currentView === 'watch') {
     renderWatch();

@@ -46,10 +46,13 @@ export function percentile(values, p) {
 
 // ---------- 価格 ----------
 
-/** mempool.space の historical-price 応答（[{time, USD}]、順不同）を検索用の索引にする。 */
-export function buildPriceIndex(prices) {
-  const rows = prices.filter((p) => p.USD > 0).sort((a, b) => a.time - b.time);
-  return { times: rows.map((p) => p.time), values: rows.map((p) => p.USD) };
+/**
+ * mempool.space の historical-price 応答（[{time, USD}]、順不同）を検索用の索引にする。
+ * value で取り出す値を変えられる（円建てなら (p) => p.JPY）。
+ */
+export function buildPriceIndex(prices, value = (p) => p.USD) {
+  const rows = prices.filter((p) => value(p) > 0).sort((a, b) => a.time - b.time);
+  return { times: rows.map((p) => p.time), values: rows.map(value) };
 }
 
 /** ts に最も近い時点の価格。価格データが始まる前（2010年7月以前）は null。 */

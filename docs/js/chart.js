@@ -75,6 +75,7 @@ function logTicks(min, max) {
  * @param {boolean} [opts.step]             階段状に描く
  * @param {(v: number) => string} opts.format 値の表示形式
  * @param {{ts: number, value: number, kind: 'in'|'out', weight: number, text: string}[]} [opts.markers]
+ * @param {{name: string, color: string, series: [number, number][]}[]} [opts.lines] 同じ軸に重ねる線
  */
 export function renderChart(container, opts) {
   const draw = () => drawChart(container, opts);
@@ -84,7 +85,7 @@ export function renderChart(container, opts) {
   return () => observer.disconnect();
 }
 
-function drawChart(container, { series, seriesName, color, step = false, format, markers = [] }) {
+function drawChart(container, { series, seriesName, color, step = false, format, markers = [], lines = [] }) {
   container.replaceChildren();
   if (series.length < 2) {
     const empty = document.createElement('p');
@@ -98,7 +99,7 @@ function drawChart(container, { series, seriesName, color, step = false, format,
   const height = 300;
   const t0 = series[0][0];
   const t1 = series[series.length - 1][0];
-  const values = series.map(([, v]) => v);
+  const values = [series, ...lines.map((line) => line.series)].flat().map(([, v]) => v);
   let min = Math.min(...values);
   let max = Math.max(...values);
   const useLog = min > 0 && max / min > 20;
@@ -142,6 +143,10 @@ function drawChart(container, { series, seriesName, color, step = false, format,
     else if (step) path += `H${x(ts).toFixed(1)}V${y(v).toFixed(1)}`;
     else path += `L${x(ts).toFixed(1)},${y(v).toFixed(1)}`;
   });
+  for (const line of lines) {
+    const d = line.series.map(([ts, v], i) => `${i ? 'L' : 'M'}${x(ts).toFixed(1)},${y(v).toFixed(1)}`).join('');
+    root.append(svg('path', { d, fill: 'none', style: `stroke:${line.color}`, 'stroke-width': 1.5, 'stroke-linejoin': 'round' }));
+  }
   root.append(svg('path', { d: path, fill: 'none', style: `stroke:${color}`, 'stroke-width': 2, 'stroke-linejoin': 'round' }));
 
   // マーカーは大きい取引を優先して描き、小さいものを上に重ねる
@@ -170,17 +175,18 @@ function drawChart(container, { series, seriesName, color, step = false, format,
   tooltip.hidden = true;
   container.append(root, tooltip);
 
-  const pointAt = (ts) => {
+  const nearestPoint = (points, ts) => {
     let lo = 0;
-    let hi = series.length - 1;
+    let hi = points.length - 1;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (series[mid][0] < ts) lo = mid + 1;
+      if (points[mid][0] < ts) lo = mid + 1;
       else hi = mid;
     }
-    if (step) return series[series[lo][0] > ts && lo > 0 ? lo - 1 : lo];
-    return lo > 0 && ts - series[lo - 1][0] < series[lo][0] - ts ? series[lo - 1] : series[lo];
+    if (step) return points[points[lo][0] > ts && lo > 0 ? lo - 1 : lo];
+    return lo > 0 && ts - points[lo - 1][0] < points[lo][0] - ts ? points[lo - 1] : points[lo];
   };
+  const pointAt = (ts) => nearestPoint(series, ts);
 
   const hide = () => {
     tooltip.hidden = true;
@@ -212,11 +218,15 @@ function drawChart(container, { series, seriesName, color, step = false, format,
     dot.setAttribute('cy', y(nearest ? nearest.value : pv));
     dot.setAttribute('visibility', nearest ? 'hidden' : 'visible');
 
-    const lines = nearest
+    const rows = nearest
       ? [formatDate(nearest.ts), nearest.text]
-      : [formatDate(step ? ts : pts), `${seriesName}: ${format(pv)}`];
+      : [
+          formatDate(step ? ts : pts),
+          `${seriesName}: ${format(pv)}`,
+          ...lines.filter((line) => line.series.length && pts >= line.series[0][0]).map((line) => `${line.name}: ${format(nearestPoint(line.series, pts)[1])}`),
+        ];
     tooltip.replaceChildren(
-      ...lines.map((line, i) => {
+      ...rows.map((line, i) => {
         const row = document.createElement('div');
         if (i === 0) row.className = 'muted';
         row.textContent = line;

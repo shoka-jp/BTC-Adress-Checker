@@ -40,7 +40,7 @@ a:hover { text-decoration: underline; }
   z-index: 5;
 }
 .brand { color: var(--text); font-size: 17px; font-weight: 700; white-space: nowrap; }
-.tabs { display: flex; gap: 4px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; }
 .tabs a {
   padding: 6px 12px;
   border-radius: 6px;
@@ -94,6 +94,17 @@ button:disabled { opacity: 0.5; cursor: default; }
 button[type="submit"] { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
 button.link { background: none; border: 0; padding: 0; color: var(--accent); }
 button.small { padding: 2px 8px; font-size: 12px; }
+.segmented { display: inline-flex; }
+.segmented button { border-radius: 0; margin-left: -1px; }
+.segmented button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+.segmented button:last-child { border-radius: 0 6px 6px 0; }
+.segmented button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.panel h3 { margin: 6px 0 8px; font-size: 13px; color: var(--text-2); font-weight: 500; }
+ul.changes { margin: 0; padding-left: 18px; }
+ul.changes li { margin-bottom: 4px; }
+.sign { border-left: 3px solid var(--border); padding: 4px 0 4px 10px; margin-bottom: 8px; }
+.sign-proven { border-left-color: var(--good); }
+.sign .sub { color: var(--text-2); font-size: 12px; }
 .status { color: var(--text-2); }
 .status.error { color: var(--critical); }
 .center { text-align: center; margin: 16px 0; }
@@ -209,6 +220,7 @@ tr.group th .sub { display: inline; margin-left: 10px; color: var(--text-2); fon
 }
 
 @media (max-width: 640px) {
+  .tabs a { padding: 6px 9px; }
   .ticker { margin-left: 0; width: 100%; }
   .score-num { font-size: 40px; }
 }

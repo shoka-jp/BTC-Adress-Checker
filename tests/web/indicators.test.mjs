@@ -1,9 +1,9 @@
 // 実行: node --test tests/web/*.test.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildPriceIndex } from '../../docs/js/analyzer.js';
+import { buildPriceIndex, priceAtOrBefore } from '../../docs/js/analyzer.js';
 import { buildIndicators, evaluateSignals, expandingRank, rolling, rsi, SIGNALS, sma } from '../../docs/js/indicators.js';
-import { mergeToJpy, mergeUsdHistory, priceAtOrBefore } from '../../docs/js/market.js';
+import { mergeToJpy, mergeUsdHistory, trailingMedian } from '../../docs/js/market.js';
 
 const DAY = 86400;
 const signalById = (result, id) => result.signals.find((s) => s.id === id);
@@ -92,14 +92,36 @@ test('priceAtOrBefore: 未来の点は使わない', () => {
   assert.equal(priceAtOrBefore(index, 500), 2);
 });
 
-test('mergeToJpy: 円建ての上場前はドル建て×ドル円、上場後は実データ', () => {
-  const kline = (day, close) => [day * DAY * 1000, '0', '0', '0', String(close)];
-  const usdt = [kline(1, 10), kline(2, 20), kline(3, 30)];
-  const jpy = [kline(3, 4600)];
-  const merged = mergeToJpy(usdt, jpy, (ts) => (ts >= 2 * DAY ? 150 : null));
-  assert.deepEqual(merged, { days: [1 * DAY, 2 * DAY, 3 * DAY], closes: [1500, 3000, 4600] });
-  // ドル円が無い時期は捨てる
-  assert.deepEqual(mergeToJpy(usdt, [], () => null), { days: [], closes: [] });
+test('trailingMedian: 直近の期間の中央値で外れ値を除き、未来の値は使わない', () => {
+  const index = buildPriceIndex(
+    [110, 111, 75, 112, 113, 200].map((USD, week) => ({ time: (week + 1) * 7 * DAY, USD })),
+  );
+  const fx = trailingMedian(index, 28);
+  assert.equal(fx(1 * 7 * DAY - 1), null);
+  assert.equal(fx(1 * 7 * DAY), 110);
+  // 3週目の 75 は外れ値。直近4週 [110,111,75] の中央値は 110
+  assert.equal(fx(3 * 7 * DAY), 110);
+  assert.equal(fx(5 * 7 * DAY), 111.5); // [111,75,112,113]
+  // 6週目の 200 は、6週目より前の時点には影響しない
+  assert.equal(fx(6 * 7 * DAY - 1), 111.5);
+  // 期間内に点が無ければ、それ以前で最後の値
+  assert.equal(fx(20 * 7 * DAY), 200);
+});
+
+test('mergeToJpy: 円建ての上場前は換算値、上場後は実データ。つなぎ目で水準を合わせる', () => {
+  const kline = (day, close, volume = 0) => [day * DAY * 1000, '0', '0', '0', String(close), '0', 0, String(volume)];
+  const usdt = [kline(1, 10, 5), kline(2, 20, 6), kline(3, 30, 7), kline(4, 40, 8)];
+  const jpy = [kline(3, 4950), kline(4, 6100)];
+  // 3日目: 換算 30×150=4500、実データ 4950 → 換算区間は 1.1 倍してつなぐ
+  const merged = mergeToJpy(usdt, jpy, () => 150);
+  assert.deepEqual(merged.days, [1 * DAY, 2 * DAY, 3 * DAY, 4 * DAY]);
+  assert.deepEqual(merged.closes.map(Math.round), [1650, 3300, 4950, 6100]);
+  assert.deepEqual(merged.volumes, [5, 6, 7, 8]);
+  // つなぎ目の前後で、騰落率がドル建てと一致する（見かけの値動きが無い）
+  assert.ok(Math.abs(merged.closes[2] / merged.closes[1] - 30 / 20) < 1e-12);
+  // 実データが無ければ換算値のまま。ドル円が無い時期は捨てる
+  assert.deepEqual(mergeToJpy(usdt, [], (ts) => (ts >= 3 * DAY ? 100 : null)).closes, [2000, 3000, 4000]);
+  assert.deepEqual(mergeToJpy(usdt, [], () => null), { days: [], closes: [], volumes: [] });
 });
 
 test('mergeUsdHistory: 週次しかない期間を日足で置き換え、細かい期間は元のまま使う', () => {

@@ -3,10 +3,9 @@
 // - そのアドレスが買い増した日・減らした日の「その後」の価格を、同じ期間の任意の日と比べる
 // - いま保有しているコインの平均取得単価と含み損益
 
-import { priceAt, txDelta } from './analyzer.js';
+import { priceAt, priceAtOrBefore, txDelta } from './analyzer.js';
 
 const DAY = 86400;
-const NOON = DAY / 2;
 export const HORIZONS = [7, 30, 90];
 /** これ未満の日数では平均が偶然に左右されすぎるので、判定を出さない。 */
 export const MIN_SAMPLE_DAYS = 20;
@@ -52,13 +51,18 @@ export function significantDays(flows, { minSats = MIN_FLOW_SATS, minShareOfLarg
   return flows.filter((f) => Math.abs(f.sats) >= floor);
 }
 
-/** day の正午から horizon 日後までの騰落率。先の価格がまだ無ければ null。 */
+/**
+ * day の終わり（翌日 0 時）から horizon 日後までの騰落率。先の価格がまだ無ければ null。
+ * その日の取引がすべて済んだ時点から測るので、取引より前の値動きは成績に入らない。
+ * 価格は各時点以前で最後の値を使い、未来の値を覗かない。
+ */
 function forwardReturn(priceIndex, day, horizon) {
   const lastTime = priceIndex.times[priceIndex.times.length - 1];
-  const later = day + NOON + horizon * DAY;
+  const start = day + DAY;
+  const later = start + horizon * DAY;
   if (later > lastTime) return null;
-  const from = priceAt(priceIndex, day + NOON);
-  const to = priceAt(priceIndex, later);
+  const from = priceAtOrBefore(priceIndex, start);
+  const to = priceAtOrBefore(priceIndex, later);
   return from && to ? to / from - 1 : null;
 }
 
@@ -106,7 +110,8 @@ export function compareToBaseline(baseline, indexes, horizon) {
  * アドレスが動いた日（UTC 0時の UNIX 秒）について、その後の騰落率をベースラインと比べる。
  */
 export function forwardStats(days, priceIndex, { startTs, endTs, horizons = HORIZONS }) {
-  const firstDay = dayOf(startTs);
+  // 価格データが始まる前の日は検証できないので、そこからは数えない
+  const firstDay = Math.max(dayOf(startTs), dayOf(priceIndex.times[0] ?? startTs));
   const indexes = days.map((day) => Math.round((day - firstDay) / DAY));
   return horizons.map((horizon) => {
     // baseline[i] = firstDay から i 日目の騰落率。先の価格がまだ無い日で打ち切る
@@ -138,6 +143,24 @@ export function timingReport(address, txs, priceIndex, startTs, endTs) {
 }
 
 /** 期間ごとの純増減（satoshi）。items は [ts, delta] の配列。 */
+/** 「実績あり」とみなす基準。両方の期間でこの水準以上なら、偶然で満たす兆候は約 4% にとどまる。 */
+export const PROVEN_SKILL = 0.9;
+export const LEANING_SKILL = 0.8;
+
+/**
+ * 複数の期間の検証結果をまとめた、兆候の実績の強さ。
+ * どれか1つの期間だけ良い、という基準だと偶然でも 4 つに 1 つが当てはまるので、すべての期間で揃うことを求める。
+ * @returns {'proven'|'leaning'|'contrary'|'unclear'}
+ */
+export function trackRecord(side, stats) {
+  const skills = stats.map((stat) => (stat.percentile == null ? null : side === 'accumulation' ? stat.percentile : 1 - stat.percentile));
+  if (skills.some((skill) => skill == null)) return 'unclear';
+  if (skills.every((skill) => skill >= PROVEN_SKILL)) return 'proven';
+  if (skills.every((skill) => skill >= LEANING_SKILL)) return 'leaning';
+  if (skills.every((skill) => skill <= 1 - LEANING_SKILL)) return 'contrary';
+  return 'unclear';
+}
+
 export function netFlowSince(items, sinceTs) {
   return items.reduce((acc, [ts, delta]) => (ts >= sinceTs ? acc + delta : acc), 0);
 }
@@ -185,6 +208,7 @@ export function holdingsCost(utxos, priceIndex, nowTs, currentPrice) {
 
 export const VERDICT_LABELS = {
   insufficient: 'サンプル不足',
+  unjudged: '判定不可（該当日が多すぎる）',
   strong_good: '偶然より明確に良い',
   good: 'やや良い',
   flat: '差は見られない',
@@ -197,7 +221,7 @@ export const VERDICT_LABELS = {
  * @param {'accumulation'|'distribution'} side
  */
 export function judgeTiming(side, stat) {
-  if (stat.percentile == null) return 'insufficient';
+  if (stat.percentile == null) return stat.n >= MIN_SAMPLE_DAYS ? 'unjudged' : 'insufficient';
   const skill = side === 'accumulation' ? stat.percentile : 1 - stat.percentile;
   if (skill >= 0.95) return 'strong_good';
   if (skill >= 0.8) return 'good';

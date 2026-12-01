@@ -105,6 +105,8 @@ ul.changes { margin: 0; padding-left: 18px; }
 ul.changes li { margin-bottom: 4px; }
 .sign { border-left: 3px solid var(--border); padding: 4px 0 4px 10px; margin-bottom: 8px; }
 .sign-proven { border-left-color: var(--good); }
+.sign-leaning { border-left-color: var(--accent); }
+.sign-contrary { border-left-color: var(--critical); }
 .sign .sub { color: var(--text-2); font-size: 12px; }
 .status { color: var(--text-2); }
 .status.error { color: var(--critical); }
@@ -160,7 +162,7 @@ tr.watched td { background: var(--highlight); }
 .chip-strong { border-color: var(--warning); color: var(--warning); }
 .verdict-strong_good, .verdict-good { border-color: var(--good); }
 .verdict-strong_bad, .verdict-bad { border-color: var(--critical); }
-.verdict-insufficient { color: var(--text-2); }
+.verdict-insufficient, .verdict-unjudged { color: var(--text-2); }
 tr.group th { background: var(--surface-2); color: var(--text); font-size: 13px; padding-top: 10px; }
 tr.group th .sub { display: inline; margin-left: 10px; color: var(--text-2); font-weight: 400; font-size: 12px; }
 .flow { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }

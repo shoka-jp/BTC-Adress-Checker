@@ -88,10 +88,10 @@ export function describeTx(tx) {
 }
 
 export const FLOW_LABELS = {
-  to_exchange: '取引所へ入金',
-  from_exchange: '取引所から出金',
-  exchange_internal: '取引所どうしの移動',
-  government_out: '政府アドレスから送金',
+  to_exchange: '登録済みの取引所アドレスへ',
+  from_exchange: '登録済みの取引所アドレスから',
+  exchange_internal: '登録済みの取引所アドレスどうし',
+  government_out: '登録済みの政府アドレスから',
 };
 
 /**

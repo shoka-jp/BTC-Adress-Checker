@@ -70,6 +70,18 @@ export function priceAt(index, ts) {
   return values[lo];
 }
 
+/** ts 以前で最後の値。検証で未来の値を覗かないよう、「最も近い点」ではなくこちらを使う。 */
+export function priceAtOrBefore(index, ts) {
+  let lo = 0;
+  let hi = index.times.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (index.times[mid] <= ts) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo > 0 ? index.values[lo - 1] : null;
+}
+
 /** [startTs, endTs] を step 秒刻み（既定は1日）にした価格系列 [[ts, price], ...]。 */
 export function dailyPrices(index, startTs, endTs, step = DAY) {
   const out = [];

@@ -38,6 +38,7 @@ const TIMEOUT_MS = 45_000;
  * @returns {Promise<{ok: true, data: any} | {ok: false, status: number, body: string}>}
  */
 async function fetchOnce(url, text, signal) {
+  signal?.throwIfAborted();
   const controller = new AbortController();
   const abort = () => controller.abort();
   const timer = setTimeout(abort, TIMEOUT_MS);
@@ -62,6 +63,7 @@ export async function request(url, { text = false, signal, retries = 4 } = {}) {
     for (let attempt = 0; ; attempt += 1) {
       let result;
       try {
+        // 順番待ちや再試行の待ち時間のあいだに中断されていたら、ここで止まる
         result = await fetchOnce(url, text, signal);
       } catch (err) {
         if (signal?.aborted) throw err;

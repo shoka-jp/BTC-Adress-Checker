@@ -2,8 +2,8 @@ import { api, EXPLORER, fetchAddressTxs } from './api.js';
 import { analyze, BEHAVIOR_LABELS, priceAt, txDelta, WEIGHTS } from './analyzer.js';
 import { formatDate, renderChart } from './chart.js';
 import { evaluateRules, evaluateSignals, RULE_FEE, SIGNAL_HORIZONS } from './indicators.js';
-import { ASSETS, getPriceIndex, loadDailySeries, refreshDailySeries, SOURCE_NOTE } from './market.js';
-import { holdingsCost, judgeTiming, MIN_FLOW_SATS, MIN_SAMPLE_DAYS, netFlowSince, timingReport, VERDICT_LABELS } from './signals.js';
+import { ASSETS, DATA_TTL_MS, getPriceIndex, loadDailySeries, SOURCE_NOTE } from './market.js';
+import { holdingsCost, judgeTiming, MIN_FLOW_SATS, MIN_SAMPLE_DAYS, netFlowSince, timingReport, trackRecord, VERDICT_LABELS } from './signals.js';
 import {
   CATEGORY_LABELS,
   describeTx,
@@ -93,12 +93,22 @@ function setStatus(el, text, isError = false) {
 
 // ---------- ウォッチリスト（ラベルの元データ） ----------
 
+const FLOW_CACHE_VERSION = 3; // 保存形式を変えたら上げる
+
+/** 保存してある入出金のうち、いまの形式のものだけを読み込む。古い形式は捨てて取り直す。 */
+function loadFlowCache() {
+  const saved = store.get('flows', {});
+  return Object.fromEntries(
+    Object.entries(saved ?? {}).filter(([, flow]) => flow?.version === FLOW_CACHE_VERSION && Array.isArray(flow.items)),
+  );
+}
+
 const watch = {
   custom: store.get('custom', []),
   hidden: store.get('hidden', []),
   snapshots: store.get('snapshots', {}),
   changes: store.get('changes', {}),
-  flows: store.get('flows', {}), // address -> {txCount, items: [[ts, delta]], coveredSince, lastTs}
+  flows: loadFlowCache(), // address -> {version, txCount, items: [[ts, delta]], coveredSince}
   rows: new Map(),
   loadedAt: 0,
   loading: false,
@@ -190,9 +200,12 @@ async function pollTip() {
     const hash = await api('/blocks/tip/hash', { text: true });
     if (hash !== feed.tipHash) {
       const latest = await api('/v1/blocks');
-      const newest = Math.max(0, ...feed.blocks.keys());
+      // 長く止まっていて、一覧に載っている範囲より古い側に穴が空いたら、古い分は捨てて連続した範囲だけにする
+      if (feed.blocks.size && latest[latest.length - 1].height > Math.max(...feed.blocks.keys()) + 1) feed.blocks.clear();
       const first = feed.blocks.size === 0;
-      const fresh = first ? latest.slice(0, BLOCKS_PER_LOAD) : latest.filter((b) => b.height > newest);
+      const oldest = first ? latest[0].height - BLOCKS_PER_LOAD + 1 : Math.min(...feed.blocks.keys());
+      // 前回の読み込みに失敗したブロックも、ここで取り直す
+      const fresh = latest.filter((b) => b.height >= oldest && !feed.blocks.has(b.height));
       tip = latest[0];
       renderTicker();
       setStatus($('#whale-status'), first ? '直近のブロックを読み込み中…' : '新しいブロックを読み込み中…');
@@ -221,11 +234,12 @@ async function loadOlder() {
   try {
     const oldest = Math.min(...feed.blocks.keys());
     const metas = await api(`/v1/blocks/${oldest - 1}`);
-    await loadBlocks(metas.slice(0, BLOCKS_PER_LOAD));
+    await loadBlocks(metas.slice(0, Math.min(BLOCKS_PER_LOAD, MAX_BLOCKS - feed.blocks.size)));
   } catch (err) {
     setStatus($('#whale-status'), errorText(err), true);
   } finally {
-    button.disabled = false;
+    // 上限まで読んだら、それ以上は読めない
+    button.disabled = feed.blocks.size >= MAX_BLOCKS;
   }
 }
 
@@ -268,15 +282,14 @@ function loadSource(tx) {
   api(`/tx/${input.txid}/status`)
     .then((status) => {
       tx.source = { ts: status.block_time ?? null };
-      // 取得時の価格を出すために価格履歴を一度だけ読む
-      if (!feedPrices) {
-        getPriceIndex()
-          .then((index) => {
-            feedPrices = index;
-            scheduleFeedRender();
-          })
-          .catch(() => {});
-      }
+      // 取得時の価格を出すための価格履歴。一定時間ごとに取り直される
+      getPriceIndex()
+        .then((index) => {
+          if (feedPrices === index) return;
+          feedPrices = index;
+          scheduleFeedRender();
+        })
+        .catch(() => {});
     })
     .catch(() => {
       tx.source = { ts: null };
@@ -321,7 +334,9 @@ function coinAgeCell(tx, block) {
   const age = coinAgeDays(tx, block);
   if (age == null) return h('span', { class: 'muted' }, tx.sourcePending ? '…' : '—');
   const then = feedPrices && priceAt(feedPrices, tx.source.ts);
-  const now = feedPrices && priceAt(feedPrices, block.timestamp);
+  // 価格履歴より新しいブロックは、いまの価格で評価する
+  const lastPriceTime = feedPrices?.times[feedPrices.times.length - 1];
+  const now = feedPrices && (block.timestamp > lastPriceTime && priceUsd ? priceUsd : priceAt(feedPrices, block.timestamp));
   const share = tx.detail.mainInput.share;
   return [
     h('span', { class: age >= YEAR_DAYS ? 'chip chip-strong' : null }, formatAge(age)),
@@ -375,9 +390,11 @@ function renderFeed() {
   const amount = (tx) => tx.detail?.moved ?? tx.value;
   const totalMoved = all.reduce((acc, tx) => acc + amount(tx), 0);
   const largest = all.reduce((a, b) => (a && amount(a) >= amount(b) ? a : b), null);
-  const sumWhere = (keep) => all.filter(keep).reduce((acc, tx) => acc + amount(tx), 0);
   const blockOf = new Map(blocks.flatMap((block) => selected.get(block.height).shown.map((tx) => [tx, block])));
-  const oldCoins = sumWhere((tx) => coinAgeDays(tx, blockOf.get(tx)) >= YEAR_DAYS);
+  // 保有期間が分かるのは最大の入力だけなので、その入力が占める分だけを数える
+  const oldCoins = all
+    .filter((tx) => coinAgeDays(tx, blockOf.get(tx)) >= YEAR_DAYS)
+    .reduce((acc, tx) => acc + amount(tx) * Math.min(1, tx.detail.mainInput.share), 0);
 
   const tile = (key, value, sub) =>
     h('div', { class: 'tile' }, h('div', { class: 'k' }, key), h('div', { class: 'v' }, value), h('div', { class: 's' }, sub ?? ' '));
@@ -386,7 +403,7 @@ function renderFeed() {
     tile(`大口送金（直近 ${blocks.length} ブロック）`, `${number(all.length)} 件`, `${feed.netOnly ? '実質移動' : '出力合計'} ${number(feed.threshold)} BTC 以上`),
     tile('実質移動の合計', btc(totalMoved, 0), priceUsd && usd((totalMoved / SATS) * priceUsd)),
     tile('最大の送金', largest ? btc(amount(largest), 0) : '—', largest && priceUsd && usd((amount(largest) / SATS) * priceUsd)),
-    tile('1年以上眠っていたコイン', btc(oldCoins, 0), '長期保有者の放出の目安'),
+    tile('1年以上動いていなかったコイン', btc(oldCoins, 0), '最大の入力が該当する分のみ'),
   );
 
   $('#whale-feed').replaceChildren(
@@ -476,7 +493,8 @@ async function refreshWatch() {
         const balance = info.chain_stats.funded_txo_sum - info.chain_stats.spent_txo_sum;
         const now = Math.floor(Date.now() / 1000);
         const previous = watch.snapshots[address];
-        if (previous && previous.balance !== balance) {
+        // 少額の送り付けで、前に検知した大きな動きの表示を上書きしない
+        if (previous && Math.abs(balance - previous.balance) >= MIN_FLOW_SATS) {
           watch.changes[address] = { delta: balance - previous.balance, at: now };
         }
         watch.snapshots[address] = { balance, at: now };
@@ -508,22 +526,17 @@ async function refreshWatch() {
 
 const FLOW_WINDOW_DAYS = 30;
 const FLOW_MAX_TXS = 200;
-const FLOW_CACHE_VERSION = 2; // 保存形式を変えたら上げる
 
 /** 直近 30 日の入出金を取得する。取引数が前回と同じなら取得済みのものを使う。 */
 async function loadRecentFlows(address, txCount) {
-  const cached = watch.flows[address];
-  if (cached?.txCount === txCount && cached.version === FLOW_CACHE_VERSION) return;
+  if (watch.flows[address]?.txCount === txCount) return;
   const since = Math.floor(Date.now() / 1000) - FLOW_WINDOW_DAYS * 86400;
   const { txs, truncated } = await fetchAddressTxs(address, { maxTxs: FLOW_MAX_TXS, startTs: since });
   const times = txs.map((tx) => tx.status.block_time);
   watch.flows[address] = {
     version: FLOW_CACHE_VERSION,
     txCount,
-    // 少額の送り付けは増減にも「最後の入出金」にも数えない
-    items: txs
-      .map((tx) => [tx.status.block_time, txDelta(address, tx)])
-      .filter(([ts, delta]) => ts >= since && Math.abs(delta) >= MIN_FLOW_SATS),
+    items: txs.map((tx) => [tx.status.block_time, txDelta(address, tx)]).filter(([ts, delta]) => ts >= since && delta !== 0),
     // 取引が多すぎて 30 日分に届かなかった場合、どこまで取得できたか
     coveredSince: truncated ? Math.min(...times) : null,
   };
@@ -558,10 +571,12 @@ function renderWatch() {
       const data = watch.rows.get(address);
       return h('td', { class: 'num muted' }, data?.error ? '' : data?.flowError ? '取得できず' : '…');
     }
+    // 少額の送り付けだけの増減は、動きなしとして見せる
+    const quiet = Math.abs(flow.sats) < MIN_FLOW_SATS;
     return h(
       'td',
-      { class: `num ${signClass(flow.sats)}` },
-      flow.sats === 0 ? '±0' : signedBtc(flow.sats),
+      { class: `num ${quiet ? 'muted' : signClass(flow.sats)}` },
+      quiet ? '±0' : signedBtc(flow.sats),
       flow.partial && h('span', { class: 'sub', title: '取引が多く、この期間の一部しか取得できていません' }, '一部のみ'),
     );
   };
@@ -569,7 +584,8 @@ function renderWatch() {
     const data = watch.rows.get(entry.address);
     const change = watch.changes[entry.address];
     const flows = watch.flows[entry.address];
-    const lastTs = flows?.items.length ? Math.max(...flows.items.map(([ts]) => ts)) : null;
+    const moves = flows?.items.filter(([, delta]) => Math.abs(delta) >= MIN_FLOW_SATS) ?? [];
+    const lastTs = moves.length ? Math.max(...moves.map(([ts]) => ts)) : null;
     return h(
       'tr',
       {},
@@ -629,6 +645,7 @@ function renderWatch() {
         balance: total((address) => watch.rows.get(address)?.balance),
         week: total((address) => recentFlow(address, 7)?.sats),
         month: total((address) => recentFlow(address, 30)?.sats),
+        partial: members.some((entry) => recentFlow(entry.address, 30)?.partial),
       };
     })
     .filter((group) => group.count);
@@ -639,7 +656,7 @@ function renderWatch() {
         { class: 'tile' },
         h('div', { class: 'k' }, `${CATEGORY_LABELS[group.category]}（${group.count} アドレス）`),
         h('div', { class: 'v' }, btc(group.balance, 0)),
-        h('div', { class: 's' }, '7日 ', h('span', { class: signClass(group.week) }, signedBtc(group.week)), ' ・ 30日 ', h('span', { class: signClass(group.month) }, signedBtc(group.month))),
+        h('div', { class: 's' }, '7日 ', h('span', { class: signClass(group.week) }, signedBtc(group.week)), ' ・ 30日 ', h('span', { class: signClass(group.month) }, signedBtc(group.month)), group.partial && '（一部のみ）'),
       ),
     ),
   );
@@ -698,11 +715,14 @@ async function runAnalysis({ address, start, end, max }) {
         maxTxs: max,
         startTs,
         signal,
-        onProgress: (count) => setStatus(status, `取引履歴を取得中… ${number(count)} 件`),
+        onProgress: (count) => signal.aborted || setStatus(status, `取引履歴を取得中… ${number(count)} 件`),
       }),
       getPriceIndex(),
     ]);
+    // 取得中に別のアドレスの分析が始まっていたら、その結果を上書きしない
+    if (signal.aborted) return;
     const result = analyze({ address, info, txs: fetched.txs, priceIndex, startTs, endTs });
+    result.coarsePrices = priceIndex.coarse === true;
     result.timing = timingReport(address, fetched.txs, priceIndex, result.start_ts, endTs);
     const now = Math.floor(Date.now() / 1000);
     result.holdings = utxos && holdingsCost(utxos, priceIndex, now, priceUsd ?? priceAt(priceIndex, now));
@@ -802,7 +822,7 @@ function timingPanel(timing) {
     h(
       'p',
       { class: 'note' },
-      `1日ごとの残高の純増減で日を分け、0.01 BTC 未満の日と、最大の日の 1% に満たない日は除いています。判定は対象日が ${MIN_SAMPLE_DAYS} 日以上あるときだけ出します。`,
+      `1日ごとの残高の純増減で日を分け、0.01 BTC 未満の日と、最大の日の 1% に満たない日は除いています。判定は対象日が ${MIN_SAMPLE_DAYS} 日以上あり、期間の 8 割以下のときだけ出します。その後の値動きは、動いた日の終値（日本時間 翌朝9時）から測っています。`,
       '判定は、動いた日をまとめて前後にずらした場合と比べたものです。上昇相場の時期に動いていただけなら「差は見られない」になります。',
       '取引所や保管用のアドレスでは、増減は顧客の入出金であって運用判断ではありません。過去の成績は将来を保証しません。',
     ),
@@ -903,6 +923,8 @@ function renderAnalysis(result, truncated, holdingsUnavailable) {
   appendRows();
 
   $('#an-result').replaceChildren(
+    result.coarsePrices &&
+      h('div', { class: 'warn' }, 'Binance の日足を取得できなかったため、2022年以前の価格は週1点の粗いデータで計算しています。時間をおいて分析し直すと解消することがあります。'),
     truncated &&
       h(
         'div',
@@ -1046,7 +1068,6 @@ function initAnalyze() {
 
 // ---------- 兆候画面 ----------
 
-const SERIES_TTL_MS = 10 * 60_000;
 const CHART_DAYS = 3 * 365;
 const SIDE_LABELS = { buy: '買い寄りの兆候', exit: '退避寄りの兆候' };
 /** judgeTiming は「増えた日 / 減った日」で向きを決めるので、兆候の向きをそれに対応させる。 */
@@ -1060,10 +1081,14 @@ const signalsView = {
 };
 
 const verdictOf = (signal, stat) => judgeTiming(SIDE_TO_TIMING[signal.side], stat);
-const isGood = (verdict) => verdict === 'good' || verdict === 'strong_good';
-const isBad = (verdict) => verdict === 'bad' || verdict === 'strong_bad';
-/** その兆候が、どれかの期間で過去に当たっていたか。 */
-const hasTrackRecord = (signal) => signal.stats.some((stat) => isGood(verdictOf(signal, stat)));
+/** すべての期間をまとめた実績の強さ（proven / leaning / contrary / unclear）。 */
+const recordOf = (signal) => trackRecord(SIDE_TO_TIMING[signal.side], signal.stats);
+const RECORD_TEXT = {
+  proven: '過去はこの兆候のあと、期待どおりに動く傾向がはっきりあった',
+  leaning: '過去はこの兆候のあと、期待どおりに動く傾向がやや見られた',
+  contrary: '過去はこの兆候と逆に動くことが多かった',
+  unclear: '過去の実績では、はっきりした差は見られない',
+};
 
 async function showSignals() {
   const asset = signalsView.asset;
@@ -1076,10 +1101,9 @@ async function showSignals() {
   );
 
   let entry = signalsView.cache.get(asset);
-  if (!entry || Date.now() - entry.loadedAt > SERIES_TTL_MS) {
+  if (!entry || Date.now() - entry.loadedAt > DATA_TTL_MS) {
     setStatus(status, '価格履歴を取得中…');
     try {
-      if (entry) refreshDailySeries();
       const series = await loadDailySeries(asset);
       entry = { series, evaluated: evaluateSignals(series.closes), rules: evaluateRules(series.closes), loadedAt: Date.now() };
       signalsView.cache.set(asset, entry);
@@ -1089,7 +1113,7 @@ async function showSignals() {
     }
   }
   if (token !== signalsView.token) return;
-  setStatus(status, `${clock(entry.loadedAt / 1000)} 時点`);
+  setStatus(status, `${localTime(entry.loadedAt / 1000)} 時点`);
   renderSignals(asset, entry);
 }
 
@@ -1193,19 +1217,12 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
       h('h3', {}, `${SIDE_LABELS[side]}（${list.length} 件点灯）`),
       list.length
         ? list.map((signal) => {
-            const proven = hasTrackRecord(signal);
-            const contrary = signal.stats.every((stat) => isBad(verdictOf(signal, stat)));
+            const record = recordOf(signal);
             return h(
               'div',
-              { class: `sign ${proven ? 'sign-proven' : ''}` },
+              { class: `sign sign-${record}` },
               h('div', {}, h('b', {}, signal.label), h('span', { class: 'muted' }, ` ${signal.streak} 日連続`)),
-              h(
-                'div',
-                { class: 'sub' },
-                signal.hint,
-                ' ・ ',
-                proven ? '過去はこの兆候のあと、期待どおりに動く傾向があった' : contrary ? '過去はこの兆候と逆に動くことが多かった' : '過去の実績では、はっきりした差は見られない',
-              ),
+              h('div', { class: 'sub' }, signal.hint, ' ・ ', RECORD_TEXT[record]),
             );
           })
         : h('p', { class: 'muted' }, '点灯している兆候はありません'),
@@ -1237,11 +1254,11 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
       : h('p', { class: 'muted' }, '状態の変わった兆候はありません'),
   );
 
-  const provenCount = (side) => active(side).filter(hasTrackRecord).length;
+  const provenCount = (side) => active(side).filter((signal) => recordOf(signal) === 'proven').length;
   const summary = h(
     'p',
     {},
-    `買い寄りの兆候が ${active('buy').length} 件（うち過去に実績のあるもの ${provenCount('buy')} 件）、`,
+    `買い寄りの兆候が ${active('buy').length} 件（うち過去の実績がはっきりしているもの ${provenCount('buy')} 件）、`,
     `退避寄りの兆候が ${active('exit').length} 件（同 ${provenCount('exit')} 件）点灯しています。`,
   );
 
@@ -1305,7 +1322,9 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
       h(
         'p',
         { class: 'note' },
-        '実績は、その兆候が出ていた日の騰落率を全日の平均と比べたものです。判定は「該当日をまとめて前後にずらした場合」との比較で、相場全体が上がっていた時期にたまたま出ていただけの兆候は「差は見られない」になります。',
+        '実績は、その兆候が出ていた日の騰落率を全日の平均と比べたものです。判定は「該当日をまとめて前後にずらした場合」との比較で、相場全体が上がっていた時期にたまたま出ていただけの兆候は評価が下がります。',
+        `11 個の兆候を 2 つの期間で調べているので、意味のない兆候でも 4 つに 1 つはどちらかの期間で「やや良い」以上になります。上の「実績がはっきりしている」は両方の期間で上位 10% に入るものだけを数えており、偶然で当てはまるのは約 4% です。`,
+        '「200日線の上／下」「ゴールデンクロス／デッドクロス」は同じ情報の裏表なので、片方に実績があればもう片方にも実績が出ます。',
         '過去に当たっていた兆候が今後も当たるとは限りません。売買の判断はご自身の責任で行ってください。',
       ),
       h('p', { class: 'note' }, `データ: ${SOURCE_NOTE}（${label} は ${ASSETS[asset].listed}〜）`),
@@ -1382,5 +1401,9 @@ function route() {
 initWhales();
 initWatch();
 initAnalyze();
+// 開いたままでも兆候が古くならないよう、定期的に取り直す
+setInterval(() => {
+  if (currentView === 'signals' && !document.hidden) showSignals();
+}, DATA_TTL_MS);
 window.addEventListener('hashchange', route);
 route();

@@ -70,7 +70,31 @@ test('request: 呼び出し側が中断したら再試行しない', async () =>
     return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))));
   };
   const pending = request('https://example.test/x', { signal: controller.signal });
+  await new Promise((resolve) => realSetTimeout(resolve, 5)); // 通信が始まるのを待つ
   controller.abort();
   await assert.rejects(pending);
+  assert.equal(calls, 1);
+});
+
+test('request: すでに中断されていれば通信を始めない', async () => {
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return json({});
+  };
+  await assert.rejects(request('https://example.test/x', { signal: AbortSignal.abort() }));
+  assert.equal(calls, 0);
+});
+
+test('request: 再試行の待ち時間に中断されたら、次の通信を始めない', async () => {
+  fastTimers();
+  const controller = new AbortController();
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    controller.abort(); // 1回目の応答（503）を返した直後に中断される
+    return json({}, 503);
+  };
+  await assert.rejects(request('https://example.test/x', { signal: controller.signal }));
   assert.equal(calls, 1);
 });

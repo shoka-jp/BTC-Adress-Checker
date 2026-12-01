@@ -18,18 +18,35 @@ export const ASSETS = {
   BNBJPY: { label: 'BNB/JPY', base: 'BNB', listed: '2017年11月' },
 };
 export const SOURCE_NOTE =
-  'Binance の日足（UTC 0時区切り）。円建ての取引が始まった 2024年3月より前は、USDT 建ての終値にドル円（mempool.space の BTC 円建て÷ドル建て、2022年以前は週次）を掛けて換算しています。';
+  'Binance の日足（日本時間 午前9時区切り）。円建ての取引が始まった 2024年3月より前は、USDT 建ての終値にドル円を掛けて換算しています。ドル円は mempool.space の BTC 円建て÷ドル建てから求め、外れ値を除くため直近91日の中央値を使っているので、実際の円建て価格とは数%ずれることがあります。';
 
-/** ts 以前で最後の値。検証で未来の値を覗かないよう、「最も近い点」ではなくこちらを使う。 */
-export function priceAtOrBefore(index, ts) {
-  let lo = 0;
-  let hi = index.times.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (index.times[mid] <= ts) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo > 0 ? index.values[lo - 1] : null;
+/** ドル円を均す期間。mempool.space の円建て履歴には外れ値が多いので、直近この日数の中央値を使う。 */
+export const FX_WINDOW_DAYS = 91;
+
+/**
+ * 「ts 以前 windowDays 日間の値の中央値」を返す関数を作る。
+ * ts より後の値は使わない。期間内に点が無ければ、それ以前で最後の値を返す。
+ */
+export function trailingMedian(index, windowDays) {
+  const { times, values } = index;
+  const firstAfter = (ts) => {
+    let lo = 0;
+    let hi = times.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (times[mid] <= ts) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  return (ts) => {
+    const end = firstAfter(ts);
+    const start = firstAfter(ts - windowDays * DAY);
+    if (end === start) return end > 0 ? values[end - 1] : null;
+    const sorted = values.slice(start, end).sort((x, y) => x - y);
+    const mid = sorted.length >> 1;
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  };
 }
 
 /** Binance の kline（[openTime(ms), open, high, low, close, ...]）から、日の開始時刻（秒）と終値を取り出す。 */
@@ -37,25 +54,34 @@ const klineDay = (kline) => kline[0] / 1000;
 const klineClose = (kline) => Number(kline[4]);
 
 /**
- * USDT 建ての日足を円に換算し、円建ての実データがある日はそれで置き換える。
+ * USDT 建ての日足を円に換算し、円建ての実データがある日はそれを使う。
+ * 換算した区間は、実データの最初の日で水準が一致するように全体を定数倍してつなぐ
+ * （つなぎ目に見かけの値動きを作らないため）。
+ *
  * @param {Array[]} usdtKlines Binance の klines
  * @param {Array[]} jpyKlines  同上（円建て）
  * @param {(ts: number) => number|null} usdJpyAt その時点のドル円
- * @returns {{days: number[], closes: number[]}} days は各日の 0 時（UNIX 秒）。最後の日は途中経過
+ * @returns {{days: number[], closes: number[], volumes: number[]}}
+ *   days は各日の 0 時（UNIX 秒）、volumes は USDT 建ての売買代金。最後の日は途中経過
  */
 export function mergeToJpy(usdtKlines, jpyKlines, usdJpyAt) {
   const actual = new Map(jpyKlines.map((k) => [klineDay(k), klineClose(k)]));
-  const days = [];
-  const closes = [];
+  const rows = [];
+  let scale = null;
   for (const kline of usdtKlines) {
     const day = klineDay(kline);
     const rate = usdJpyAt(day + DAY);
-    const close = actual.get(day) ?? (rate ? klineClose(kline) * rate : null);
-    if (close == null) continue;
-    days.push(day);
-    closes.push(close);
+    const converted = rate ? klineClose(kline) * rate : null;
+    const real = actual.get(day) ?? null;
+    if (real != null && converted != null && scale == null) scale = real / converted;
+    if (real == null && converted == null) continue;
+    rows.push({ day, real, converted, volume: Number(kline[7]) });
   }
-  return { days, closes };
+  return {
+    days: rows.map((row) => row.day),
+    closes: rows.map((row) => row.real ?? row.converted * (scale ?? 1)),
+    volumes: rows.map((row) => row.volume),
+  };
 }
 
 /**
@@ -72,19 +98,20 @@ export function mergeUsdHistory(mempoolPrices, klines, denseFrom = MEMPOOL_DENSE
   return buildPriceIndex([...kept, ...daily]);
 }
 
+/** 取得した価格データを使い回す時間。これを過ぎたら取り直して、直近の値動きを反映する。 */
+export const DATA_TTL_MS = 10 * 60_000;
+
 const cache = new Map();
-/** 同じデータを何度も取りに行かないよう、取得中・取得済みの結果を使い回す。失敗したら次回は取り直す。 */
+/** 同じデータを何度も取りに行かないよう、取得中・取得済みの結果を一定時間使い回す。失敗したら次回は取り直す。 */
 function cached(key, load) {
-  if (!cache.has(key)) {
-    cache.set(
-      key,
-      load().catch((err) => {
-        cache.delete(key);
-        throw err;
-      }),
-    );
-  }
-  return cache.get(key);
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < DATA_TTL_MS) return hit.promise;
+  const promise = load().catch((err) => {
+    if (cache.get(key)?.promise === promise) cache.delete(key);
+    throw err;
+  });
+  cache.set(key, { promise, at: Date.now() });
+  return promise;
 }
 
 async function fetchKlines(symbol) {
@@ -107,8 +134,13 @@ const getMempoolHistory = (currency) =>
  */
 export function getPriceIndex() {
   return cached('usd-index', async () => {
-    const [prices, klines] = await Promise.all([getMempoolHistory('USD'), getKlines('BTCUSDT').catch(() => [])]);
-    return mergeUsdHistory(prices, klines);
+    const [prices, klines] = await Promise.all([getMempoolHistory('USD'), getKlines('BTCUSDT').catch(() => null)]);
+    // Binance が取れなかった結果は使い回さず、次に必要になったとき取り直す
+    if (!klines) queueMicrotask(() => cache.delete('usd-index'));
+    const index = mergeUsdHistory(prices, klines ?? []);
+    /** 2017年8月〜2022年の価格が週次の粗いデータのままかどうか */
+    index.coarse = !klines;
+    return index;
   });
 }
 
@@ -121,10 +153,5 @@ export async function loadDailySeries(asset) {
   const { base } = ASSETS[asset];
   const [prices, usdt, jpy] = await Promise.all([getMempoolHistory('JPY'), getKlines(`${base}USDT`), getKlines(`${base}JPY`)]);
   const usdJpy = buildPriceIndex(prices, (p) => (p.JPY > 0 && p.USD > 0 ? p.JPY / p.USD : 0));
-  return mergeToJpy(usdt, jpy, (ts) => priceAtOrBefore(usdJpy, ts));
-}
-
-/** 取得済みの円建て日足を捨て、次回は取り直させる。 */
-export function refreshDailySeries() {
-  for (const key of [...cache.keys()]) if (key.startsWith('klines:') || key === 'mempool:JPY') cache.delete(key);
+  return mergeToJpy(usdt, jpy, trailingMedian(usdJpy, FX_WINDOW_DAYS));
 }

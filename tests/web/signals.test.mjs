@@ -8,6 +8,7 @@ import {
   holdingsCost,
   judgeTiming,
   netFlowSince,
+  trackRecord,
   significantDays,
   timingReport,
 } from '../../docs/js/signals.js';
@@ -106,6 +107,40 @@ test('forwardStats: 期間のほとんどの日で動いているなら判定し
   const [stat] = forwardStats(most, index, { startTs: day(0), endTs: day(120), horizons: [7] });
   assert.equal(stat.n, 110);
   assert.equal(stat.percentile, null);
+  assert.equal(judgeTiming('accumulation', stat), 'unjudged');
+});
+
+test('forwardStats: 動いた日の終値から測り、取引より前の値動きを成績に入れない', () => {
+  // 10日目の日中に +50% 急騰し、その日の夜に買った。その後は横ばい
+  const index = buildPriceIndex([
+    { time: day(9), USD: 100 },
+    { time: day(10), USD: 100 }, // 10日目 0 時
+    { time: day(10) + 15 * 3600, USD: 150 }, // 15 時に急騰
+    { time: day(11), USD: 150 },
+    { time: day(18), USD: 150 },
+    { time: day(40), USD: 150 },
+  ]);
+  const [stat] = forwardStats([day(10)], index, { startTs: day(9), endTs: day(40), horizons: [7] });
+  assert.equal(stat.n, 1);
+  assert.equal(stat.mean, 0);
+});
+
+test('forwardStats: 価格データが始まる前の取引があっても、それ以降の日は検証できる', () => {
+  const index = pricesFrom(100, (n) => 100 + n);
+  const [stat] = forwardStats([day(-30), day(10)], index, { startTs: day(-30), endTs: day(99), horizons: [7] });
+  assert.equal(stat.n, 1);
+  assert.ok(stat.baselineMean > 0);
+});
+
+test('trackRecord: すべての期間で揃ったときだけ「実績あり」', () => {
+  const stats = (...percentiles) => percentiles.map((percentile) => ({ percentile }));
+  assert.equal(trackRecord('accumulation', stats(0.95, 0.91)), 'proven');
+  assert.equal(trackRecord('accumulation', stats(0.95, 0.85)), 'leaning');
+  assert.equal(trackRecord('accumulation', stats(0.99, 0.5)), 'unclear');
+  assert.equal(trackRecord('accumulation', stats(0.1, 0.15)), 'contrary');
+  assert.equal(trackRecord('distribution', stats(0.05, 0.08)), 'proven');
+  assert.equal(trackRecord('distribution', stats(0.95, 0.9)), 'contrary');
+  assert.equal(trackRecord('accumulation', stats(0.99, null)), 'unclear');
 });
 
 test('judgeTiming: サンプル不足と差なし', () => {

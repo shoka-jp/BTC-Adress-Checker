@@ -1105,7 +1105,7 @@ async function showSignals() {
     setStatus(status, '価格履歴を取得中…');
     try {
       const series = await loadDailySeries(asset);
-      entry = { series, evaluated: evaluateSignals(series.closes), rules: evaluateRules(series.closes), loadedAt: Date.now() };
+      entry = { series, evaluated: evaluateSignals(series.closes, { volumes: series.volumes }), rules: evaluateRules(series.closes), loadedAt: Date.now() };
       signalsView.cache.set(asset, entry);
     } catch (err) {
       if (token === signalsView.token) setStatus(status, `${errorText(err)}。時間をおいて開き直してください`, true);
@@ -1323,8 +1323,8 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
         'p',
         { class: 'note' },
         '実績は、その兆候が出ていた日の騰落率を全日の平均と比べたものです。判定は「該当日をまとめて前後にずらした場合」との比較で、相場全体が上がっていた時期にたまたま出ていただけの兆候は評価が下がります。',
-        `11 個の兆候を 2 つの期間で調べているので、意味のない兆候でも 4 つに 1 つはどちらかの期間で「やや良い」以上になります。上の「実績がはっきりしている」は両方の期間で上位 10% に入るものだけを数えており、偶然で当てはまるのは約 4% です。`,
-        '「200日線の上／下」「ゴールデンクロス／デッドクロス」は同じ情報の裏表なので、片方に実績があればもう片方にも実績が出ます。',
+        `${signals.length} 個の兆候を ${SIGNAL_HORIZONS.length} つの期間で調べているので、意味のない兆候でも 4 つに 1 つはどちらかの期間で「やや良い」以上になります。上の「実績がはっきりしている」は両方の期間で上位 10% に入るものだけを数えており、偶然で当てはまるのは約 4% です。`,
+        '「200日線の上／下」「ゴールデンクロス／デッドクロス」「90日前より高い／安い」は同じ情報の裏表なので、片方に実績があればもう片方にも実績が出ます。出来高は USDT 建ての売買代金で、本日分は途中経過のため「出来高を伴う」兆候は日中には点きにくくなります。',
         '過去に当たっていた兆候が今後も当たるとは限りません。売買の判断はご自身の責任で行ってください。',
       ),
       h('p', { class: 'note' }, `データ: ${SOURCE_NOTE}（${label} は ${ASSETS[asset].listed}〜）`),

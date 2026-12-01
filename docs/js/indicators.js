@@ -64,7 +64,17 @@ export function expandingRank(values, minHistory = WARMUP_DAYS) {
   return out;
 }
 
-export function buildIndicators(closes) {
+/** 出来高の急増とみなす倍率（前日までの 20 日平均に対して）と、そのときの値動きの大きさ。 */
+const VOLUME_SURGE = 2;
+const SURGE_MOVE = 0.03;
+/** 「強い勢い」とみなす 30 日間の騰落率。 */
+const STRONG_MOVE_30 = 0.2;
+
+/**
+ * @param {number[]} closes  日足の終値
+ * @param {number[]} [volumes] 日ごとの売買代金。無ければ出来高を使う兆候は点灯しない
+ */
+export function buildIndicators(closes, volumes = []) {
   const sma50 = sma(closes, 50);
   const sma200 = sma(closes, 200);
   const ratio200 = closes.map((close, i) => (sma200[i] ? close / sma200[i] : null));
@@ -73,8 +83,15 @@ export function buildIndicators(closes) {
   // 「更新」は前日までの 20 日と比べる
   const previousHigh20 = [null, ...rolling(closes, 20).slice(0, -1)];
   const previousLow20 = [null, ...rolling(closes, 20, Math.min).slice(0, -1)];
+  const change = (days) => closes.map((close, i) => (i >= days ? close / closes[i - days] - 1 : null));
+  const averageVolume = sma(volumes, 20);
   return {
     closes,
+    change1: change(1),
+    change30: change(30),
+    change90: change(90),
+    // 当日の売買代金が、前日までの 20 日平均の何倍か
+    volumeRatio: closes.map((_, i) => (i >= 1 && averageVolume[i - 1] ? volumes[i] / averageVolume[i - 1] : null)),
     sma50,
     sma200,
     ratio200,
@@ -112,6 +129,27 @@ export const SIGNALS = [
     label: '20日高値を更新',
     hint: '直近の値幅を上に抜けた',
     test: (x, i) => i >= 20 && x.closes[i] > x.previousHigh20[i],
+  },
+  {
+    id: 'momentum_30_up',
+    side: 'buy',
+    label: '30日で20%以上の上昇',
+    hint: '強い上昇の勢い',
+    test: (x, i) => x.change30[i] != null && x.change30[i] >= STRONG_MOVE_30,
+  },
+  {
+    id: 'momentum_90_up',
+    side: 'buy',
+    label: '90日前より高い',
+    hint: '3か月の流れが上向き',
+    test: (x, i) => x.change90[i] != null && x.change90[i] > 0,
+  },
+  {
+    id: 'volume_up',
+    side: 'buy',
+    label: '出来高を伴う上昇',
+    hint: '売買代金が20日平均の2倍超で、前日比3%以上の上昇',
+    test: (x, i) => x.volumeRatio[i] != null && x.volumeRatio[i] > VOLUME_SURGE && x.change1[i] >= SURGE_MOVE,
   },
   {
     id: 'cheap',
@@ -156,6 +194,27 @@ export const SIGNALS = [
     test: (x, i) => i >= 20 && x.closes[i] < x.previousLow20[i],
   },
   {
+    id: 'momentum_30_down',
+    side: 'exit',
+    label: '30日で20%以上の下落',
+    hint: '強い下落の勢い',
+    test: (x, i) => x.change30[i] != null && x.change30[i] <= -STRONG_MOVE_30,
+  },
+  {
+    id: 'momentum_90_down',
+    side: 'exit',
+    label: '90日前より安い',
+    hint: '3か月の流れが下向き',
+    test: (x, i) => x.change90[i] != null && x.change90[i] < 0,
+  },
+  {
+    id: 'volume_down',
+    side: 'exit',
+    label: '出来高を伴う下落',
+    hint: '売買代金が20日平均の2倍超で、前日比3%以上の下落',
+    test: (x, i) => x.volumeRatio[i] != null && x.volumeRatio[i] > VOLUME_SURGE && x.change1[i] <= -SURGE_MOVE,
+  },
+  {
     id: 'overheated',
     side: 'exit',
     label: '200日線に対して過熱（過去の上位20%）',
@@ -176,11 +235,12 @@ export const SIGNALS = [
  * 実績は「その兆候が出ていた日」の horizon 日後の騰落率を、全日の平均と比べたもの。
  *
  * @param {number[]} closes 日足の終値（最後の要素が最新。当日の途中経過でもよい）
+ * @param {{volumes?: number[], horizons?: number[]}} [options] volumes は closes と同じ並びの売買代金
  * @returns {{indicators, firstIndex, signals: {id, side, label, hint, active, streak, days, stats}[]}}
  *   streak は現在の状態（点灯または消灯）が続いている日数
  */
-export function evaluateSignals(closes, horizons = SIGNAL_HORIZONS) {
-  const indicators = buildIndicators(closes);
+export function evaluateSignals(closes, { volumes = [], horizons = SIGNAL_HORIZONS } = {}) {
+  const indicators = buildIndicators(closes, volumes);
   const last = closes.length - 1;
   // 過去の分布を使う指標が出そろう位置から検証する
   const firstIndex = Math.min(WARMUP_DAYS + 200, Math.max(0, last));

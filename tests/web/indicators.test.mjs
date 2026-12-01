@@ -66,7 +66,7 @@ test('evaluateSignals: 上がり続ける相場ではトレンド系が点灯し
 test('evaluateSignals: 周期的な相場では「割安」のあとに上がり、「過熱」のあとに下がる', () => {
   // 200日周期で 100〜300 を行き来する
   const closes = Array.from({ length: 3000 }, (_, i) => 200 - 100 * Math.cos((2 * Math.PI * i) / 200));
-  const result = evaluateSignals(closes, [30]);
+  const result = evaluateSignals(closes, { horizons: [30] });
   const cheap = signalById(result, 'cheap');
   assert.ok(cheap.days > 100);
   const [stat] = cheap.stats;
@@ -75,6 +75,31 @@ test('evaluateSignals: 周期的な相場では「割安」のあとに上がり
   assert.ok(stat.percentile > 0.6 && stat.percentile < 0.95);
   const overheated = signalById(result, 'overheated');
   assert.ok(overheated.stats[0].mean < overheated.stats[0].baselineMean);
+});
+
+test('勢いと出来高の兆候', () => {
+  // 100 日横ばい → 1 日で +10%（売買代金 5 倍）→ 横ばい → 1 日で -10%（売買代金 5 倍）
+  const closes = [...Array(100).fill(100), 110, ...Array(40).fill(110), 99, 99];
+  const volumes = closes.map((_, i) => (i === 100 || i === 141 ? 500 : 100));
+  const x = buildIndicators(closes, volumes);
+  const on = (id, i) => SIGNALS.find((s) => s.id === id).test(x, i);
+  assert.equal(on('volume_up', 100), true);
+  assert.equal(on('volume_up', 101), false);
+  assert.equal(on('volume_down', 141), true);
+  assert.equal(on('volume_down', 100), false);
+  // 出来高が増えていなければ、大きく動いても点かない
+  assert.equal(SIGNALS.find((s) => s.id === 'volume_up').test(buildIndicators(closes, closes.map(() => 100)), 100), false);
+  // 出来高のデータが無くても落ちない
+  assert.equal(SIGNALS.find((s) => s.id === 'volume_up').test(buildIndicators(closes), 100), false);
+
+  assert.equal(on('momentum_90_up', 120), true); // 30 日目（100）より高い
+  assert.equal(on('momentum_90_down', 120), false);
+  assert.equal(on('momentum_90_up', 50), false); // 90 日そろう前
+  assert.equal(on('momentum_30_up', 120), false); // +10% では足りない
+  const rally = [...Array(40).fill(100), ...Array.from({ length: 30 }, (_, i) => 100 * 1.01 ** (i + 1))];
+  assert.equal(SIGNALS.find((s) => s.id === 'momentum_30_up').test(buildIndicators(rally), 69), true);
+  const slump = rally.map((v) => 20000 / v);
+  assert.equal(SIGNALS.find((s) => s.id === 'momentum_30_down').test(buildIndicators(slump), 69), true);
 });
 
 test('evaluateSignals: 履歴が短くても落ちない', () => {

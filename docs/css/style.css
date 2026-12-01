@@ -78,7 +78,8 @@ footer { max-width: 1200px; margin: 0 auto; padding: 16px; color: var(--text-2);
   gap: 8px 14px;
   margin-bottom: 12px;
 }
-.toolbar label { color: var(--text-2); display: inline-flex; align-items: center; gap: 6px; }
+.toolbar label { color: var(--text-2); display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; }
+select { max-width: 100%; }
 .toolbar input:not([type="checkbox"]), select, button {
   font: inherit;
   color: var(--text);

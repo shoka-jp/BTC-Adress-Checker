@@ -197,7 +197,9 @@ async function pollTip() {
       renderTicker();
       setStatus($('#whale-status'), first ? '直近のブロックを読み込み中…' : '新しいブロックを読み込み中…');
       await loadBlocks(fresh);
-      feed.tipHash = hash;
+      // ブロック一覧は最新ハッシュより数秒遅れて更新されることがある。
+      // 一覧にまだ載っていなければ「確認済み」にせず、次の確認で取り直す
+      if (latest[0].id === hash) feed.tipHash = hash;
       if (!first) {
         announce(fresh);
         if (currentView === 'watch') refreshWatch();

@@ -30,27 +30,51 @@ const release = () => {
   else active -= 1;
 };
 
-/** GET して JSON（text: true なら文字列）を返す。429 と 5xx・通信断は間隔を空けて再試行する。 */
+/** 応答が返らないまま待ち続けないための上限。これを超えたら通信断として再試行する。 */
+const TIMEOUT_MS = 45_000;
+
+/**
+ * 1回分の GET。本文を読み終えるまでを制限時間に含める。
+ * @returns {Promise<{ok: true, data: any} | {ok: false, status: number, body: string}>}
+ */
+async function fetchOnce(url, text, signal) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, TIMEOUT_MS);
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (res.ok) return { ok: true, data: await (text ? res.text() : res.json()) };
+    return { ok: false, status: res.status, body: (await res.text().catch(() => '')).slice(0, 200) };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+/**
+ * GET して JSON（text: true なら文字列）を返す。
+ * 429 と 5xx・通信断・時間切れは間隔を空けて再試行する。
+ */
 export async function request(url, { text = false, signal, retries = 4 } = {}) {
   await acquire();
   try {
     for (let attempt = 0; ; attempt += 1) {
-      let res;
+      let result;
       try {
-        res = await fetch(url, { signal });
+        result = await fetchOnce(url, text, signal);
       } catch (err) {
         if (signal?.aborted) throw err;
         if (attempt >= retries) throw new ApiError(0, `${new URL(url).host} に接続できませんでした`);
         await sleep(1000 * (attempt + 1));
         continue;
       }
-      if (res.ok) return text ? res.text() : res.json();
-      if ((res.status === 429 || res.status >= 500) && attempt < retries) {
+      if (result.ok) return result.data;
+      if ((result.status === 429 || result.status >= 500) && attempt < retries) {
         await sleep(1500 * 2 ** attempt);
         continue;
       }
-      const body = (await res.text().catch(() => '')).slice(0, 200);
-      throw new ApiError(res.status, body || `HTTP ${res.status}`);
+      throw new ApiError(result.status, result.body || `HTTP ${result.status}`);
     }
   } finally {
     release();

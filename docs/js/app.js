@@ -571,12 +571,10 @@ function renderWatch() {
       const data = watch.rows.get(address);
       return h('td', { class: 'num muted' }, data?.error ? '' : data?.flowError ? '取得できず' : '…');
     }
-    // 少額の送り付けだけの増減は、動きなしとして見せる
-    const quiet = Math.abs(flow.sats) < MIN_FLOW_SATS;
     return h(
       'td',
-      { class: `num ${quiet ? 'muted' : signClass(flow.sats)}` },
-      quiet ? '±0' : signedBtc(flow.sats),
+      { class: 'num' },
+      flowSpan(flow.sats),
       flow.partial && h('span', { class: 'sub', title: '取引が多く、この期間の一部しか取得できていません' }, '一部のみ'),
     );
   };
@@ -634,21 +632,7 @@ function renderWatch() {
     h('tbody', {}, entries.map(row)),
   );
 
-  // 分類ごとの合計。取得が済んだアドレスだけを足す
-  const groups = Object.keys(CATEGORY_LABELS)
-    .map((category) => {
-      const members = entries.filter((entry) => (entry.category ?? 'other') === category);
-      const total = (pick) => members.reduce((acc, entry) => acc + (pick(entry.address) ?? 0), 0);
-      return {
-        category,
-        count: members.length,
-        balance: total((address) => watch.rows.get(address)?.balance),
-        week: total((address) => recentFlow(address, 7)?.sats),
-        month: total((address) => recentFlow(address, 30)?.sats),
-        partial: members.some((entry) => recentFlow(entry.address, 30)?.partial),
-      };
-    })
-    .filter((group) => group.count);
+  const groups = categoryTotals();
   $('#watch-tiles').replaceChildren(
     ...groups.map((group) =>
       h(
@@ -656,7 +640,7 @@ function renderWatch() {
         { class: 'tile' },
         h('div', { class: 'k' }, `${CATEGORY_LABELS[group.category]}（${group.count} アドレス）`),
         h('div', { class: 'v' }, btc(group.balance, 0)),
-        h('div', { class: 's' }, '7日 ', h('span', { class: signClass(group.week) }, signedBtc(group.week)), ' ・ 30日 ', h('span', { class: signClass(group.month) }, signedBtc(group.month)), group.partial && '（一部のみ）'),
+        h('div', { class: 's' }, '7日 ', flowSpan(group.week), ' ・ 30日 ', flowSpan(group.month), group.partial && '（一部のみ）'),
       ),
     ),
   );
@@ -1133,6 +1117,65 @@ function signalRecord(signal, stat) {
   ];
 }
 
+/** 純増減の表示。少額の送り付けだけの増減は、動きなし（±0）として見せる。 */
+function flowSpan(sats) {
+  const quiet = Math.abs(sats) < MIN_FLOW_SATS;
+  return h('span', { class: quiet ? 'muted' : signClass(sats) }, quiet ? '±0' : signedBtc(sats));
+}
+
+/** ウォッチリストの分類ごとの残高と純増減。取得が済んだアドレスだけを足す。 */
+function categoryTotals() {
+  const entries = watchlist();
+  return Object.keys(CATEGORY_LABELS)
+    .map((category) => {
+      const members = entries.filter((entry) => (entry.category ?? 'other') === category);
+      const total = (pick) => members.reduce((acc, entry) => acc + (pick(entry.address) ?? 0), 0);
+      return {
+        category,
+        count: members.length,
+        loaded: members.filter((entry) => watch.flows[entry.address]).length,
+        balance: total((address) => watch.rows.get(address)?.balance ?? watch.snapshots[address]?.balance),
+        week: total((address) => recentFlow(address, 7)?.sats),
+        month: total((address) => recentFlow(address, 30)?.sats),
+        partial: members.some((entry) => recentFlow(entry.address, 30)?.partial),
+      };
+    })
+    .filter((group) => group.count);
+}
+
+function whaleContextPanel() {
+  const groups = categoryTotals().filter((group) => group.loaded);
+  const checkedAt = Math.max(0, ...Object.values(watch.snapshots).map((snapshot) => snapshot.at ?? 0));
+  return h(
+    'div',
+    { class: 'panel' },
+    h('h2', {}, '大口アドレスの動き（参考）', h('small', {}, checkedAt ? `${localTime(checkedAt)} に確認した時点` : '')),
+    groups.length
+      ? h(
+          'div',
+          { class: 'tiles' },
+          groups.map((group) =>
+            h(
+              'div',
+              { class: 'tile' },
+              h('div', { class: 'k' }, `${CATEGORY_LABELS[group.category]}（${group.loaded} アドレス）`),
+              h('div', { class: 'v' }, flowSpan(group.month)),
+              h('div', { class: 's' }, '直近30日の純増減', group.partial && '（一部のみ）', ' ・ 7日 ', flowSpan(group.week)),
+            ),
+          ),
+        )
+      : h('p', { class: 'muted' }, 'まだ取得していません。'),
+    h(
+      'p',
+      { class: 'note' },
+      h('a', { href: '#/watch' }, 'ウォッチリスト'),
+      'を開くと最新の残高に更新されます。取引所の残高が増える＝預け入れが増えている（売りに回りうる）、減る＝引き出されている、が一般的な見方ですが、登録しているのは一部のアドレスだけで、取引所内部の移動でも増減します。直近の大きな送金は',
+      h('a', { href: '#/whales' }, '大口送金'),
+      'で見られます。',
+    ),
+  );
+}
+
 const RULE_COLORS = { hold: 'var(--text)', above_200: 'var(--accent)', golden_cross: 'var(--series-out)', channel: 'var(--series-in)' };
 const times = (value) => `${number(value, value < 10 ? 2 : value < 100 ? 1 : 0)}倍`;
 
@@ -1208,6 +1251,7 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
     tile('RSI（14日）', x.rsi14[last] != null ? number(x.rsi14[last], 0) : '—', '30未満で売られすぎ・70超で買われすぎ'),
   );
 
+  const exitRuleStates = ruleResult.rules.filter((rule) => rule.id !== 'hold');
   const active = (side) => signals.filter((signal) => signal.side === side && signal.active);
   const activeList = (side) => {
     const list = active(side);
@@ -1260,7 +1304,26 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
     {},
     `買い寄りの兆候が ${active('buy').length} 件（うち過去の実績がはっきりしているもの ${provenCount('buy')} 件）、`,
     `退避寄りの兆候が ${active('exit').length} 件（同 ${provenCount('exit')} 件）点灯しています。`,
+    ` 下の 3 つの退避ルールのうち、いま「保有」を示すのは ${exitRuleStates.filter((rule) => rule.heldNow).length} つ、「退避」を示すのは ${exitRuleStates.filter((rule) => !rule.heldNow).length} つです。`,
   );
+
+  const guide = h(
+    'details',
+    { class: 'panel guide' },
+    h('summary', {}, 'この画面の読み方'),
+    h(
+      'ul',
+      {},
+      h('li', {}, '「兆候」は日足の終値から機械的に判定した状態です。買い寄り・退避寄りの数だけで決めず、それぞれの「過去の実績」を合わせて見てください。実績の無い兆候は、点いていても根拠になりません。'),
+      h('li', {}, '線の色が緑の兆候は、過去に 30 日後・90 日後の両方で期待どおりに動いていたものです。赤は逆に動いていたもので、その兆候を理由に動くと裏目に出やすかったことを示します。'),
+      h('li', {}, '「退避ルールの成績」は、実際にそのルールで売買していたらどうなったかです。資産の倍率だけでなく、最大の下落と売買回数（税金・手間）を見比べてください。'),
+      h('li', {}, '日足は日本時間の午前 9 時に確定します。それまでの本日分は途中経過で、その日のうちに点いたり消えたりします。'),
+      h('li', {}, '過去の検証は 2017 年以降の 2〜3 回の大きな相場の波に基づいています。今後も同じように動く保証はありません。'),
+    ),
+  );
+
+  // BTC は大口アドレスの動きも参考になる。ウォッチリストで取得済みの分があれば要約する
+  const whaleContext = asset === 'BTCJPY' ? whaleContextPanel() : null;
 
   const tableRows = (side) => [
     h('tr', { class: 'group' }, h('th', { colspan: 5 }, SIDE_LABELS[side], h('span', { class: 'sub' }, side === 'buy' ? 'その後の騰落率が全日平均より高ければ当たり' : 'その後の騰落率が全日平均より低ければ当たり'))),
@@ -1286,6 +1349,7 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
 
   $('#sig-result').replaceChildren(
     tiles,
+    guide,
     h('div', { class: 'panel' }, h('h2', {}, 'いま出ている兆候', h('small', {}, '日足の終値で判定（本日分は途中経過）')), summary, h('div', { class: 'grid-2' }, activeList('buy'), activeList('exit')), recent),
     h(
       'div',
@@ -1301,6 +1365,7 @@ function renderSignals(asset, { series, evaluated, rules: ruleResult }) {
       chart,
     ),
     rulesPanel(days, ruleResult, equityChart),
+    whaleContext,
     h(
       'div',
       { class: 'panel' },

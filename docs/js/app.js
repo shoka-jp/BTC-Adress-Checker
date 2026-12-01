@@ -1,7 +1,19 @@
 import { api, EXPLORER, fetchAddressTxs, getPriceIndex } from './api.js';
-import { analyze, BEHAVIOR_LABELS, WEIGHTS } from './analyzer.js';
+import { analyze, BEHAVIOR_LABELS, priceAt, txDelta, WEIGHTS } from './analyzer.js';
 import { formatDate, renderChart } from './chart.js';
-import { describeTx, isValidAddress, KIND_LABELS, KNOWN_WHALES, pickWhales, SATS } from './whales.js';
+import { holdingsCost, judgeTiming, MIN_FLOW_SATS, MIN_SAMPLE_DAYS, netFlowSince, timingReport, VERDICT_LABELS } from './signals.js';
+import {
+  CATEGORY_LABELS,
+  describeTx,
+  FLOW_LABELS,
+  flowDirection,
+  formatAge,
+  isValidAddress,
+  KIND_LABELS,
+  KNOWN_WHALES,
+  pickWhales,
+  SATS,
+} from './whales.js';
 
 // ---------- 共通ユーティリティ ----------
 
@@ -42,6 +54,10 @@ const number = (value, digits = 0) =>
 const btc = (sats, digits = Math.abs(sats) > 0 && Math.abs(sats) < SATS ? 4 : 2) => `${number(sats / SATS, digits)} BTC`;
 const signedBtc = (sats) => `${sats > 0 ? '+' : sats < 0 ? '−' : ''}${btc(Math.abs(sats))}`;
 const pct = (value) => `${number(value * 100, 1)}%`;
+const signedPct = (value) => `${value > 0 ? '+' : value < 0 ? '−' : ''}${number(Math.abs(value) * 100, 1)}%`;
+const signClass = (value) => (value > 0 ? 'pos' : value < 0 ? 'neg' : 'muted');
+const localTime = (ts) =>
+  new Date(ts * 1000).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 function usd(value) {
   if (value == null) return '—';
   const abs = Math.abs(value);
@@ -73,6 +89,7 @@ const watch = {
   hidden: store.get('hidden', []),
   snapshots: store.get('snapshots', {}),
   changes: store.get('changes', {}),
+  flows: store.get('flows', {}), // address -> {txCount, items: [[ts, delta]], coveredSince, lastTs}
   rows: new Map(),
   loadedAt: 0,
   loading: false,
@@ -82,7 +99,12 @@ const watchlist = () => [
   ...KNOWN_WHALES.filter((w) => !watch.hidden.includes(w.address)),
   ...watch.custom.map((w) => ({ ...w, custom: true })),
 ];
-const labelOf = (address) => watchlist().find((w) => w.address === address)?.label ?? null;
+const watchEntry = (address) => watchlist().find((w) => w.address === address);
+const labelOf = (address) => watchEntry(address)?.label ?? null;
+const categoryOf = (address) => {
+  const entry = watchEntry(address);
+  return entry ? (entry.category ?? 'other') : null;
+};
 
 function addressLink(address) {
   if (!isValidAddress(address)) return h('span', { class: 'addr muted' }, address);
@@ -214,6 +236,7 @@ function loadDetail(tx) {
   api(`/tx/${tx.txid}`)
     .then((raw) => {
       tx.detail = describeTx(raw);
+      tx.flow = flowDirection(tx.detail, categoryOf);
     })
     .catch(() => {
       tx.failed = true;
@@ -223,6 +246,39 @@ function loadDetail(tx) {
       scheduleFeedRender();
     });
 }
+
+let feedPrices = null;
+
+/** 動いたコインがいつからそこにあったか（最大の入力が作られた時刻）を調べる。 */
+function loadSource(tx) {
+  const input = tx.detail?.mainInput;
+  if (!input || tx.source || tx.sourcePending) return;
+  tx.sourcePending = true;
+  api(`/tx/${input.txid}/status`)
+    .then((status) => {
+      tx.source = { ts: status.block_time ?? null };
+      // 取得時の価格を出すために価格履歴を一度だけ読む
+      if (!feedPrices) {
+        getPriceIndex()
+          .then((index) => {
+            feedPrices = index;
+            scheduleFeedRender();
+          })
+          .catch(() => {});
+      }
+    })
+    .catch(() => {
+      tx.source = { ts: null };
+    })
+    .finally(() => {
+      tx.sourcePending = false;
+      scheduleFeedRender();
+    });
+}
+
+const YEAR_DAYS = 365;
+/** 送金時点でのコインの保有日数。まだ分からなければ null。 */
+const coinAgeDays = (tx, block) => (tx.source?.ts ? Math.max(0, (block.timestamp - tx.source.ts) / 86400) : null);
 
 function scheduleFeedRender() {
   if (feed.renderQueued) return;
@@ -238,18 +294,35 @@ function selectWhales(block) {
   const threshold = feed.threshold * SATS;
   const candidates = block.whales.filter((tx) => tx.value >= threshold);
   candidates.forEach(loadDetail);
-  if (!feed.netOnly) return { shown: candidates, pending: 0 };
+  const shown = feed.netOnly
+    ? candidates
+        .filter((tx) => tx.failed || tx.detail?.moved >= threshold)
+        .sort((a, b) => (b.detail?.moved ?? b.value) - (a.detail?.moved ?? a.value))
+    : candidates;
+  shown.forEach(loadSource);
   return {
-    shown: candidates
-      .filter((tx) => tx.failed || tx.detail?.moved >= threshold)
-      .sort((a, b) => (b.detail?.moved ?? b.value) - (a.detail?.moved ?? a.value)),
-    pending: candidates.filter((tx) => !tx.detail && !tx.failed).length,
+    shown,
+    pending: feed.netOnly ? candidates.filter((tx) => !tx.detail && !tx.failed).length : 0,
   };
 }
 
-function whaleRow(tx) {
+function coinAgeCell(tx, block) {
+  const age = coinAgeDays(tx, block);
+  if (age == null) return h('span', { class: 'muted' }, tx.sourcePending ? '…' : '—');
+  const then = feedPrices && priceAt(feedPrices, tx.source.ts);
+  const now = feedPrices && priceAt(feedPrices, block.timestamp);
+  const share = tx.detail.mainInput.share;
+  return [
+    h('span', { class: age >= YEAR_DAYS ? 'chip chip-strong' : null }, formatAge(age)),
+    // 置かれてすぐのコインは値動きがほぼ無く、情報にならないので出さない
+    age >= 30 && then && now && h('span', { class: 'sub' }, `${usd(then)} で取得 `, h('span', { class: signClass(now / then - 1) }, signedPct(now / then - 1))),
+    share < 0.9 && h('span', { class: 'sub' }, `最大の入力（全体の ${number(share * 100, 0)}%）`),
+  ];
+}
+
+function whaleRow(tx, block) {
   const detail = tx.detail;
-  const watched = detail?.addresses.some((address) => labelOf(address));
+  const watched = detail && [...detail.senders, ...detail.receivers].some((address) => labelOf(address));
   const more = (count, shown) => (count > shown ? h('span', { class: 'muted' }, `ほか ${number(count - shown)} 件`) : null);
   const flow = detail
     ? h(
@@ -272,7 +345,13 @@ function whaleRow(tx) {
     { class: watched ? 'watched' : null },
     h('td', { class: 'num' }, h('b', {}, btc(tx.value)), priceUsd && h('span', { class: 'sub' }, usd((tx.value / SATS) * priceUsd))),
     h('td', { class: 'num' }, detail ? btc(detail.moved) : '—'),
-    h('td', {}, detail ? h('span', { class: 'chip' }, KIND_LABELS[detail.kind]) : ''),
+    h(
+      'td',
+      {},
+      detail ? h('span', { class: 'chip' }, KIND_LABELS[detail.kind]) : '',
+      tx.flow && h('span', { class: 'chip chip-strong' }, FLOW_LABELS[tx.flow]),
+    ),
+    h('td', {}, detail ? coinAgeCell(tx, block) : ''),
     h('td', {}, flow),
     h('td', {}, h('a', { href: `${EXPLORER}/tx/${tx.txid}`, target: '_blank', rel: 'noopener' }, `${tx.txid.slice(0, 8)}…`)),
   );
@@ -285,15 +364,18 @@ function renderFeed() {
   const amount = (tx) => tx.detail?.moved ?? tx.value;
   const totalMoved = all.reduce((acc, tx) => acc + amount(tx), 0);
   const largest = all.reduce((a, b) => (a && amount(a) >= amount(b) ? a : b), null);
+  const sumWhere = (keep) => all.filter(keep).reduce((acc, tx) => acc + amount(tx), 0);
+  const blockOf = new Map(blocks.flatMap((block) => selected.get(block.height).shown.map((tx) => [tx, block])));
+  const oldCoins = sumWhere((tx) => coinAgeDays(tx, blockOf.get(tx)) >= YEAR_DAYS);
 
   const tile = (key, value, sub) =>
     h('div', { class: 'tile' }, h('div', { class: 'k' }, key), h('div', { class: 'v' }, value), h('div', { class: 's' }, sub ?? ' '));
   $('#whale-tiles').replaceChildren(
     tile('BTC 価格', usd(priceUsd)),
-    tile('最新ブロック', tip ? number(tip.height) : '—', tip && ago(tip.timestamp)),
     tile(`大口送金（直近 ${blocks.length} ブロック）`, `${number(all.length)} 件`, `${feed.netOnly ? '実質移動' : '出力合計'} ${number(feed.threshold)} BTC 以上`),
     tile('実質移動の合計', btc(totalMoved, 0), priceUsd && usd((totalMoved / SATS) * priceUsd)),
     tile('最大の送金', largest ? btc(amount(largest), 0) : '—', largest && priceUsd && usd((amount(largest) / SATS) * priceUsd)),
+    tile('1年以上眠っていたコイン', btc(oldCoins, 0), '長期保有者の放出の目安'),
   );
 
   $('#whale-feed').replaceChildren(
@@ -306,7 +388,7 @@ function renderFeed() {
           'div',
           { class: 'block-head' },
           h('span', {}, 'ブロック ', h('a', { href: `${EXPLORER}/block/${block.id}`, target: '_blank', rel: 'noopener' }, h('b', {}, number(block.height)))),
-          h('span', {}, `${dateTime(block.timestamp)} UTC（${ago(block.timestamp)}）`),
+          h('span', {}, `${localTime(block.timestamp)}（${ago(block.timestamp)}）`),
           block.pool && h('span', {}, block.pool),
           h('span', {}, `大口 ${whales.length} 件 / 全 ${number(block.txCount)} 取引${pending ? `（${pending} 件を判定中…）` : ''}`),
         ),
@@ -320,9 +402,9 @@ function renderFeed() {
                 h(
                   'thead',
                   {},
-                  h('tr', {}, h('th', { class: 'num' }, '出力合計'), h('th', { class: 'num' }, '実質移動'), h('th', {}, '種別'), h('th', {}, '送金元 → 送金先'), h('th', {}, 'Tx')),
+                  h('tr', {}, h('th', { class: 'num' }, '出力合計'), h('th', { class: 'num' }, '実質移動'), h('th', {}, '種別'), h('th', {}, '保有期間'), h('th', {}, '送金元 → 送金先'), h('th', {}, 'Tx')),
                 ),
-                h('tbody', {}, whales.map(whaleRow)),
+                h('tbody', {}, whales.map((tx) => whaleRow(tx, block))),
               ),
             )
           : h('div', { class: 'empty' }, pending ? '内訳を確認中…' : 'しきい値以上の送金はありません'),
@@ -393,6 +475,10 @@ async function refreshWatch() {
           pending: info.mempool_stats.funded_txo_sum - info.mempool_stats.spent_txo_sum,
           pendingCount: info.mempool_stats.tx_count,
         });
+        renderWatch();
+        await loadRecentFlows(address, info.chain_stats.tx_count).catch(() => {
+          watch.rows.get(address).flowError = true;
+        });
       } catch (err) {
         failed += 1;
         watch.rows.set(address, { error: errorText(err) });
@@ -402,10 +488,42 @@ async function refreshWatch() {
   );
   store.set('snapshots', watch.snapshots);
   store.set('changes', watch.changes);
+  store.set('flows', watch.flows);
   watch.loadedAt = Date.now();
   watch.loading = false;
   $('#watch-refresh').disabled = false;
   setStatus($('#watch-status'), failed ? `${failed} 件を取得できませんでした` : `${clock(Date.now() / 1000)} 更新`, failed > 0);
+}
+
+const FLOW_WINDOW_DAYS = 30;
+const FLOW_MAX_TXS = 200;
+const FLOW_CACHE_VERSION = 2; // 保存形式を変えたら上げる
+
+/** 直近 30 日の入出金を取得する。取引数が前回と同じなら取得済みのものを使う。 */
+async function loadRecentFlows(address, txCount) {
+  const cached = watch.flows[address];
+  if (cached?.txCount === txCount && cached.version === FLOW_CACHE_VERSION) return;
+  const since = Math.floor(Date.now() / 1000) - FLOW_WINDOW_DAYS * 86400;
+  const { txs, truncated } = await fetchAddressTxs(address, { maxTxs: FLOW_MAX_TXS, startTs: since });
+  const times = txs.map((tx) => tx.status.block_time);
+  watch.flows[address] = {
+    version: FLOW_CACHE_VERSION,
+    txCount,
+    // 少額の送り付けは増減にも「最後の入出金」にも数えない
+    items: txs
+      .map((tx) => [tx.status.block_time, txDelta(address, tx)])
+      .filter(([ts, delta]) => ts >= since && Math.abs(delta) >= MIN_FLOW_SATS),
+    // 取引が多すぎて 30 日分に届かなかった場合、どこまで取得できたか
+    coveredSince: truncated ? Math.min(...times) : null,
+  };
+}
+
+/** 直近 days 日の純増減。取得できていない期間が含まれるときは partial を立てる。 */
+function recentFlow(address, days) {
+  const flow = watch.flows[address];
+  if (!flow) return null;
+  const since = Date.now() / 1000 - days * 86400;
+  return { sats: netFlowSince(flow.items, since), partial: flow.coveredSince != null && flow.coveredSince > since };
 }
 
 function removeFromWatch(entry) {
@@ -423,9 +541,24 @@ function renderWatch() {
   const entries = watchlist().sort(
     (a, b) => (watch.rows.get(b.address)?.balance ?? -1) - (watch.rows.get(a.address)?.balance ?? -1),
   );
+  const flowCell = (address, days) => {
+    const flow = recentFlow(address, days);
+    if (!flow) {
+      const data = watch.rows.get(address);
+      return h('td', { class: 'num muted' }, data?.error ? '' : data?.flowError ? '取得できず' : '…');
+    }
+    return h(
+      'td',
+      { class: `num ${signClass(flow.sats)}` },
+      flow.sats === 0 ? '±0' : signedBtc(flow.sats),
+      flow.partial && h('span', { class: 'sub', title: '取引が多く、この期間の一部しか取得できていません' }, '一部のみ'),
+    );
+  };
   const row = (entry) => {
     const data = watch.rows.get(entry.address);
     const change = watch.changes[entry.address];
+    const flows = watch.flows[entry.address];
+    const lastTs = flows?.items.length ? Math.max(...flows.items.map(([ts]) => ts)) : null;
     return h(
       'tr',
       {},
@@ -433,6 +566,8 @@ function renderWatch() {
         'td',
         {},
         entry.label || h('span', { class: 'muted' }, 'ラベルなし'),
+        ' ',
+        h('span', { class: 'chip' }, CATEGORY_LABELS[entry.category ?? 'other']),
         h('a', { class: 'addr sub', href: `${EXPLORER}/address/${entry.address}`, target: '_blank', rel: 'noopener', title: entry.address }, shortAddress(entry.address)),
       ),
       h(
@@ -441,7 +576,9 @@ function renderWatch() {
         data?.error ? h('span', { class: 'neg' }, data.error) : data ? h('b', {}, btc(data.balance)) : '…',
         data?.balance != null && priceUsd && h('span', { class: 'sub' }, usd((data.balance / SATS) * priceUsd)),
       ),
-      h('td', { class: 'num' }, data?.txCount != null ? number(data.txCount) : ''),
+      flowCell(entry.address, 7),
+      flowCell(entry.address, 30),
+      h('td', {}, lastTs ? [formatDate(lastTs), h('span', { class: 'sub' }, ago(lastTs))] : flows && h('span', { class: 'muted' }, `${FLOW_WINDOW_DAYS}日以上なし`)),
       h(
         'td',
         {},
@@ -462,8 +599,38 @@ function renderWatch() {
     );
   };
   $('#watch-table').replaceChildren(
-    h('thead', {}, h('tr', {}, h('th', {}, 'ラベル / アドレス'), h('th', { class: 'num' }, '残高'), h('th', { class: 'num' }, '取引数'), h('th', {}, '前回確認からの変化'), h('th', {}, ''))),
+    h(
+      'thead',
+      {},
+      h('tr', {}, h('th', {}, 'ラベル / アドレス'), h('th', { class: 'num' }, '残高'), h('th', { class: 'num' }, '直近7日の純増減'), h('th', { class: 'num' }, '直近30日の純増減'), h('th', {}, '最後の入出金'), h('th', {}, '前回確認からの変化'), h('th', {}, '')),
+    ),
     h('tbody', {}, entries.map(row)),
+  );
+
+  // 分類ごとの合計。取得が済んだアドレスだけを足す
+  const groups = Object.keys(CATEGORY_LABELS)
+    .map((category) => {
+      const members = entries.filter((entry) => (entry.category ?? 'other') === category);
+      const total = (pick) => members.reduce((acc, entry) => acc + (pick(entry.address) ?? 0), 0);
+      return {
+        category,
+        count: members.length,
+        balance: total((address) => watch.rows.get(address)?.balance),
+        week: total((address) => recentFlow(address, 7)?.sats),
+        month: total((address) => recentFlow(address, 30)?.sats),
+      };
+    })
+    .filter((group) => group.count);
+  $('#watch-tiles').replaceChildren(
+    ...groups.map((group) =>
+      h(
+        'div',
+        { class: 'tile' },
+        h('div', { class: 'k' }, `${CATEGORY_LABELS[group.category]}（${group.count} アドレス）`),
+        h('div', { class: 'v' }, btc(group.balance, 0)),
+        h('div', { class: 's' }, '7日 ', h('span', { class: signClass(group.week) }, signedBtc(group.week)), ' ・ 30日 ', h('span', { class: signClass(group.month) }, signedBtc(group.month))),
+      ),
+    ),
   );
 }
 
@@ -474,7 +641,7 @@ function initWatch() {
     const label = $('#watch-label').value.trim();
     if (!isValidAddress(address)) return setStatus($('#watch-status'), 'アドレスの形式が正しくありません', true);
     if (watchlist().some((w) => w.address === address)) return setStatus($('#watch-status'), 'すでに登録されています', true);
-    watch.custom.push({ address, label });
+    watch.custom.push({ address, label, category: $('#watch-category').value });
     store.set('custom', watch.custom);
     event.target.reset();
     renderWatch();
@@ -512,8 +679,10 @@ async function runAnalysis({ address, start, end, max }) {
   $('#an-result').replaceChildren();
   setStatus(status, '取引履歴を取得中…');
   try {
-    const [info, fetched, priceIndex] = await Promise.all([
+    const [info, utxos, fetched, priceIndex] = await Promise.all([
       api(`/address/${address}`, { signal }),
+      // UTXO が多すぎるアドレスでは API がエラーを返すので、その場合は取得単価の表示だけ省く
+      api(`/address/${address}/utxo`, { signal, retries: 1 }).catch(() => null),
       fetchAddressTxs(address, {
         maxTxs: max,
         startTs,
@@ -523,7 +692,10 @@ async function runAnalysis({ address, start, end, max }) {
       getPriceIndex(),
     ]);
     const result = analyze({ address, info, txs: fetched.txs, priceIndex, startTs, endTs });
-    renderAnalysis(result, fetched.truncated);
+    result.timing = timingReport(address, fetched.txs, priceIndex, result.start_ts, endTs);
+    const now = Math.floor(Date.now() / 1000);
+    result.holdings = utxos && holdingsCost(utxos, priceIndex, now, priceUsd ?? priceAt(priceIndex, now));
+    renderAnalysis(result, fetched.truncated, utxos == null);
     setStatus(status, '');
   } catch (err) {
     if (!signal.aborted) setStatus(status, errorText(err), true);
@@ -568,7 +740,103 @@ function exportJson(result) {
   download(`${result.address}_analysis.json`, 'application/json', JSON.stringify(rest, null, 2));
 }
 
-function renderAnalysis(result, truncated) {
+function timingPanel(timing) {
+  const side = (key, title, hint) => {
+    const { days, btc: amount, stats } = timing[key];
+    return [
+      h('tr', { class: 'group' }, h('th', { colspan: 8 }, `${title}（${number(days)} 日・計 ${number(amount, amount < 100 ? 2 : 0)} BTC）`, h('span', { class: 'sub' }, hint))),
+      ...stats.map((stat) => {
+        const verdict = judgeTiming(key, stat);
+        const diff = stat.mean != null && stat.baselineMean != null ? stat.mean - stat.baselineMean : null;
+        const cell = (value, format = signedPct, colored = true) =>
+          h('td', { class: `num ${value != null && colored ? signClass(value) : ''}` }, value != null ? format(value) : '—');
+        return h(
+          'tr',
+          {},
+          h('td', {}, `${stat.horizon} 日後`),
+          h('td', { class: 'num' }, number(stat.n)),
+          cell(stat.mean),
+          cell(stat.median),
+          cell(stat.winRate, pct, false),
+          cell(stat.baselineMean),
+          cell(diff),
+          h('td', {}, h('span', { class: `chip verdict-${verdict}` }, VERDICT_LABELS[verdict]), stat.percentile != null && h('span', { class: 'sub' }, `時期をずらした場合の ${pct(stat.percentile)} を上回る`)),
+        );
+      }),
+    ];
+  };
+  return h(
+    'div',
+    { class: 'panel' },
+    h('h2', {}, '売買タイミングの検証', h('small', {}, 'このアドレスが動いた後、価格はどうなったか')),
+    h(
+      'div',
+      { class: 'scroll' },
+      h(
+        'table',
+        {},
+        h(
+          'thead',
+          {},
+          h('tr', {}, h('th', {}, '期間'), h('th', { class: 'num' }, '対象日数'), h('th', { class: 'num' }, '平均'), h('th', { class: 'num' }, '中央値'), h('th', { class: 'num' }, '上昇した割合'), h('th', { class: 'num' }, '同じ期間の全日平均'), h('th', { class: 'num' }, '差'), h('th', {}, '判定')),
+        ),
+        h(
+          'tbody',
+          {},
+          side('accumulation', '残高が増えた日', 'その後に上がっていれば、買い増しのタイミングが良い'),
+          side('distribution', '残高が減った日', 'その後に下がっていれば、放出のタイミングが良い'),
+        ),
+      ),
+    ),
+    h(
+      'p',
+      { class: 'note' },
+      `1日ごとの残高の純増減で日を分け、0.01 BTC 未満の日と、最大の日の 1% に満たない日は除いています。判定は対象日が ${MIN_SAMPLE_DAYS} 日以上あるときだけ出します。`,
+      '判定は、動いた日をまとめて前後にずらした場合と比べたものです。上昇相場の時期に動いていただけなら「差は見られない」になります。',
+      '取引所や保管用のアドレスでは、増減は顧客の入出金であって運用判断ではありません。過去の成績は将来を保証しません。',
+    ),
+  );
+}
+
+function holdingsPanel(holdings, unavailable, kv) {
+  if (unavailable) {
+    return h('div', { class: 'panel' }, h('h2', {}, '保有コインの取得単価'), h('p', { class: 'muted' }, '未使用の出力（UTXO）が多すぎて API から取得できないため、このアドレスでは計算できません。'));
+  }
+  if (!holdings) return null;
+  return h(
+    'div',
+    { class: 'panel' },
+    h('h2', {}, '保有コインの取得単価', h('small', {}, `いま残っている ${number(holdings.count)} 個の UTXO から計算`)),
+    h(
+      'div',
+      { class: 'grid-2' },
+      h(
+        'div',
+        {},
+        kv('平均取得単価', usd(holdings.averageCost)),
+        kv(
+          '現在価格との差（含み損益）',
+          holdings.unrealizedRatio != null
+            ? h('span', { class: signClass(holdings.unrealizedRatio) }, `${signedPct(holdings.unrealizedRatio)}（${usd(holdings.unrealizedUsd)}）`)
+            : '—',
+        ),
+        kv('平均保有期間', formatAge(holdings.averageAgeDays)),
+      ),
+      h(
+        'div',
+        { class: 'bars' },
+        holdings.buckets.flatMap((bucket) => [
+          h('span', {}, bucket.label),
+          h('div', { class: 'bar-track' }, h('div', { class: 'bar-fill', style: `width:${bucket.share * 100}%` })),
+          h('span', { class: 'val' }, `${btc(bucket.btc * SATS)}（${pct(bucket.share)}）`),
+        ]),
+      ),
+    ),
+    h('p', { class: 'note' }, '取得単価は「そのコインがこのアドレスに着いた時点の価格」です。取引所の内部移動やウォレット間の移し替えでも更新されるので、購入価格とは限りません。'),
+  );
+}
+
+function renderAnalysis(result, truncated, holdingsUnavailable) {
   analysis.dispose.forEach((dispose) => dispose());
   analysis.dispose = [];
 
@@ -657,7 +925,10 @@ function renderAnalysis(result, truncated) {
         bar('保有効率', score.holding_efficiency_component, WEIGHTS.holding_efficiency),
         bar('損切りペナルティ', score.stop_loss_penalty, WEIGHTS.stop_loss_penalty, true),
       ),
+      h('p', { class: 'note' }, 'このスコアは期間全体の価格分布を後から見て付けた評価です。予測力があるかどうかは、下の「売買タイミングの検証」で確かめてください。'),
     ),
+    timingPanel(result.timing),
+    holdingsPanel(result.holdings, holdingsUnavailable, kv),
     h(
       'div',
       { class: 'panel grid-2' },

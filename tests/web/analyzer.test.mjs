@@ -97,6 +97,17 @@ test('支出は入力が参照する出力で受取と対応付ける（FIFO で
   assert.equal(spends[1].realized_gain_ratio, null);
 });
 
+test('少額の送り付けはイベントに数えない', () => {
+  const txs = [
+    tx('dust', 100, [], [out(ME, 546)]),
+    tx('real', 200, [], [out(ME, 5e7)]),
+    tx('sweep', 300, [input('dust', 0, ME, 546), input('real', 0, ME, 5e7)], [out('x', 5e7)]),
+  ];
+  const { receives, spends } = extractEvents(ME, txs, () => 10, 0, 1000);
+  assert.deepEqual(receives.map((r) => r.txid), ['real']);
+  assert.deepEqual(spends.map((s) => s.amount_btc), [0.5]);
+});
+
 test('分類: 安値圏受取・高値圏流出・利確・損切り・再蓄積', () => {
   const receives = [
     { timestamp: 0, btc_price_usd: 10, amount_btc: 1 },

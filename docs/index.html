@@ -42,18 +42,31 @@
         確定済みブロックに入った取引のうち、しきい値以上を動かしたものを表示します（約10分ごとに更新）。
         「実質移動」は送金元と同じアドレスへ戻るお釣りを除いた額です。新しいアドレスへのお釣りは区別できないため、上限値として見てください。
         ウォッチリストのアドレスが関わる取引は行を強調します。
+        「保有期間」は動いたコイン（最大の入力）がそのアドレスに置かれていた期間と、置かれた時点からの値動きです。
+        長く眠っていたコインが利益の乗った状態で動くのは、長期保有者の売却の前触れとして注目されます。
       </p>
     </section>
 
     <section id="view-watch" hidden>
+      <div class="tiles" id="watch-tiles"></div>
       <form class="toolbar" id="watch-form">
         <input id="watch-address" placeholder="追加するアドレス（bc1… / 1… / 3…）" autocomplete="off" spellcheck="false" required>
         <input id="watch-label" placeholder="ラベル（任意）" autocomplete="off" maxlength="40">
+        <select id="watch-category" aria-label="分類">
+          <option value="other">その他</option>
+          <option value="exchange">取引所</option>
+          <option value="government">政府</option>
+          <option value="company">事業者</option>
+        </select>
         <button type="submit">追加</button>
         <button type="button" id="watch-refresh">残高を更新</button>
         <span class="status" id="watch-status" aria-live="polite"></span>
       </form>
       <div class="scroll"><table id="watch-table"></table></div>
+      <p class="note">
+        読み方の目安: 取引所の残高が増える＝預け入れが増えている（売りに回りうる）、減る＝引き出されている（長期保有に移る傾向）。
+        政府アドレスの残高が減る＝売却や移管の可能性。いずれも一般的な見方で、内部移動でも増減します。
+      </p>
       <p class="note">
         ウォッチリストと前回確認時の残高はこのブラウザ（localStorage）にだけ保存されます。
         既定のアドレスのラベルは公開情報にもとづく推定で、正しさは保証されません。

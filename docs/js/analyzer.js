@@ -6,6 +6,11 @@ export const LOW_PRICE_PERCENTILE = 25;
 export const HIGH_PRICE_PERCENTILE = 75;
 export const RE_ACCUMULATION_DAYS = 30;
 const DAY = 86400;
+/**
+ * これ未満の入出金（0.0001 BTC）はスコアの対象にしない。有名なアドレスには少額の送り付けが
+ * 大量に届き、件数で数えるスコアがそれだけで決まってしまうため。
+ */
+export const DUST_SATS = 1e4;
 
 export const WEIGHTS = {
   take_profit_ratio: 0.3,
@@ -93,14 +98,14 @@ export function txDelta(address, tx) {
  * 支出は入力が参照する出力（txid:vout）で元の受取と正確に対応付ける。
  * 元の受取が取得範囲の外にある支出は、取得単価が分からないので損益を出さない。
  */
-export function extractEvents(address, txs, priceFn, startTs, endTs) {
+export function extractEvents(address, txs, priceFn, startTs, endTs, minSats = DUST_SATS) {
   const confirmed = txs.filter((tx) => txTime(tx) != null).sort((a, b) => txTime(a) - txTime(b));
 
   const receivesByOutpoint = new Map();
   for (const tx of confirmed) {
     const ts = txTime(tx);
     tx.vout.forEach((out, idx) => {
-      if (out.scriptpubkey_address !== address || !(out.value > 0)) return;
+      if (out.scriptpubkey_address !== address || !(out.value >= minSats)) return;
       receivesByOutpoint.set(`${tx.txid}:${idx}`, {
         txid: tx.txid,
         timestamp: ts,
@@ -122,7 +127,7 @@ export function extractEvents(address, txs, priceFn, startTs, endTs) {
     const price = priceFn(ts);
     for (const inp of tx.vin) {
       const prevout = inp.prevout;
-      if (prevout?.scriptpubkey_address !== address || !(prevout.value > 0)) continue;
+      if (prevout?.scriptpubkey_address !== address || !(prevout.value >= minSats)) continue;
       const amount = prevout.value / SATS;
       const source = receivesByOutpoint.get(`${inp.txid}:${inp.vout}`) ?? null;
       const ev = {

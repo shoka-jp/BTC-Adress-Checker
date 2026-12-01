@@ -10,6 +10,7 @@
   --series-in: #00a888;
   --series-out: #e76624;
   --critical: #eb6263;
+  --warning: #d9a514;
   --good: #0aac23;
   --highlight: #1b2a44;
 }
@@ -144,6 +145,12 @@ tr.watched td { background: var(--highlight); }
   color: var(--text);
 }
 .label-chip { border-color: var(--accent); }
+.chip-strong { border-color: var(--warning); color: var(--warning); }
+.verdict-strong_good, .verdict-good { border-color: var(--good); }
+.verdict-strong_bad, .verdict-bad { border-color: var(--critical); }
+.verdict-insufficient { color: var(--text-2); }
+tr.group th { background: var(--surface-2); color: var(--text); font-size: 13px; padding-top: 10px; }
+tr.group th .sub { display: inline; margin-left: 10px; color: var(--text-2); font-weight: 400; font-size: 12px; }
 .flow { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
 .flow .arrow { color: var(--text-2); }
 .party { display: inline-flex; flex-direction: column; gap: 2px; }
@@ -163,6 +170,7 @@ tr.watched td { background: var(--highlight); }
 .score-num { font-size: 48px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
 .score-num small { font-size: 16px; color: var(--text-2); font-weight: 400; }
 .score-verdict { flex: 1 1 280px; }
+.grid-2 > .bars { margin-top: 4px; align-content: start; }
 .bars { display: grid; grid-template-columns: max-content 1fr max-content; gap: 6px 12px; align-items: center; margin-top: 14px; }
 .bar-track { height: 10px; background: var(--surface-2); border-radius: 4px; overflow: hidden; }
 .bar-fill { height: 100%; background: var(--accent); border-radius: 4px; }

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BTC クジラ観測</title>
+  <meta name="description" content="ビットコインの大口送金・大口アドレスをブラウザだけで観測し、アドレスの売買の上手さを推定するツール">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐋</text></svg>">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="#/whales">🐋 BTC クジラ観測</a>
+    <nav class="tabs" aria-label="画面切り替え">
+      <a href="#/whales" data-view="whales">大口送金</a>
+      <a href="#/watch" data-view="watch">ウォッチリスト</a>
+      <a href="#/analyze" data-view="analyze">アドレス分析</a>
+    </nav>
+    <div class="ticker" id="ticker" aria-live="polite"></div>
+  </header>
+
+  <main>
+    <section id="view-whales" hidden>
+      <div class="tiles" id="whale-tiles"></div>
+      <div class="toolbar">
+        <label>しきい値
+          <select id="threshold">
+            <option value="50">50 BTC 以上</option>
+            <option value="100">100 BTC 以上</option>
+            <option value="250">250 BTC 以上</option>
+            <option value="500">500 BTC 以上</option>
+            <option value="1000">1,000 BTC 以上</option>
+          </select>
+        </label>
+        <label class="check"><input type="checkbox" id="net-only"> お釣りを除いた実質移動額で判定</label>
+        <label class="check"><input type="checkbox" id="notify"> 新着をブラウザ通知</label>
+        <span class="status" id="whale-status" aria-live="polite"></span>
+      </div>
+      <div id="whale-feed"></div>
+      <div class="center"><button id="load-older" type="button">さらに過去の 6 ブロックを読む</button></div>
+      <p class="note">
+        確定済みブロックに入った取引のうち、しきい値以上を動かしたものを表示します（約10分ごとに更新）。
+        「実質移動」は送金元と同じアドレスへ戻るお釣りを除いた額です。新しいアドレスへのお釣りは区別できないため、上限値として見てください。
+        ウォッチリストのアドレスが関わる取引は行を強調します。
+      </p>
+    </section>
+
+    <section id="view-watch" hidden>
+      <form class="toolbar" id="watch-form">
+        <input id="watch-address" placeholder="追加するアドレス（bc1… / 1… / 3…）" autocomplete="off" spellcheck="false" required>
+        <input id="watch-label" placeholder="ラベル（任意）" autocomplete="off" maxlength="40">
+        <button type="submit">追加</button>
+        <button type="button" id="watch-refresh">残高を更新</button>
+        <span class="status" id="watch-status" aria-live="polite"></span>
+      </form>
+      <div class="scroll"><table id="watch-table"></table></div>
+      <p class="note">
+        ウォッチリストと前回確認時の残高はこのブラウザ（localStorage）にだけ保存されます。
+        既定のアドレスのラベルは公開情報にもとづく推定で、正しさは保証されません。
+        <button type="button" class="link" id="watch-reset">既定のリストに戻す</button>
+      </p>
+    </section>
+
+    <section id="view-analyze" hidden>
+      <form class="toolbar" id="analyze-form">
+        <input id="an-address" placeholder="分析するアドレス（bc1… / 1… / 3…）" autocomplete="off" spellcheck="false" required>
+        <label>開始 <input type="date" id="an-start"></label>
+        <label>終了 <input type="date" id="an-end"></label>
+        <label>取得する取引数
+          <select id="an-max">
+            <option value="500">最新 500 件</option>
+            <option value="1000" selected>最新 1,000 件</option>
+            <option value="2500">最新 2,500 件</option>
+            <option value="5000">最新 5,000 件</option>
+          </select>
+        </label>
+        <button type="submit">分析する</button>
+        <span class="status" id="an-status" aria-live="polite"></span>
+      </form>
+      <div id="an-result">
+        <p class="note">
+          アドレスの入出金履歴と BTC 価格を突き合わせ、安値圏での受取・高値圏での支出などの行動から
+          Smartness Score（0〜100）を推定します。開始日を空にすると、取得できた最古の取引から分析します。
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    データ: <a href="https://mempool.space" target="_blank" rel="noopener">mempool.space</a> 公開 API（ブラウザから直接取得）。
+    本ツールの推定は投資助言ではなく、オンチェーンデータだけでは主体や意図を特定できません。
+  </footer>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

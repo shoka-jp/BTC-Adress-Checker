@@ -1,0 +1,808 @@
+import { api, EXPLORER, fetchAddressTxs, getPriceIndex } from './api.js';
+import { analyze, BEHAVIOR_LABELS, WEIGHTS } from './analyzer.js';
+import { formatDate, renderChart } from './chart.js';
+import { describeTx, isValidAddress, KIND_LABELS, KNOWN_WHALES, pickWhales, SATS } from './whales.js';
+
+// ---------- 共通ユーティリティ ----------
+
+const $ = (selector) => document.querySelector(selector);
+
+/** DOM 要素を作る。文字列は必ずテキストノードになるので API 由来の値をそのまま渡してよい。 */
+function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value == null || value === false) continue;
+    if (key === 'class') el.className = value;
+    else if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
+    else el.setAttribute(key, value === true ? '' : value);
+  }
+  el.append(...children.flat().filter((child) => child != null && child !== false));
+  return el;
+}
+
+const store = {
+  get(key, fallback) {
+    try {
+      return JSON.parse(localStorage.getItem(`whale.${key}`)) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  },
+  set(key, value) {
+    try {
+      localStorage.setItem(`whale.${key}`, JSON.stringify(value));
+    } catch {
+      // 保存できない環境（プライベートモードなど）でも表示は続ける
+    }
+  },
+};
+
+const number = (value, digits = 0) =>
+  value.toLocaleString('ja-JP', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const btc = (sats, digits = Math.abs(sats) > 0 && Math.abs(sats) < SATS ? 4 : 2) => `${number(sats / SATS, digits)} BTC`;
+const signedBtc = (sats) => `${sats > 0 ? '+' : sats < 0 ? '−' : ''}${btc(Math.abs(sats))}`;
+const pct = (value) => `${number(value * 100, 1)}%`;
+function usd(value) {
+  if (value == null) return '—';
+  const abs = Math.abs(value);
+  if (abs >= 1e9) return `$${number(value / 1e9, 2)}B`;
+  if (abs >= 1e6) return `$${number(value / 1e6, 1)}M`;
+  return `$${number(value, abs < 10 ? 2 : 0)}`;
+}
+const clock = (ts) => new Date(ts * 1000).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
+const dateTime = (ts) => `${formatDate(ts)} ${new Date(ts * 1000).toISOString().slice(11, 16)}`;
+function ago(ts) {
+  const seconds = Math.max(0, Date.now() / 1000 - ts);
+  if (seconds < 90) return 'たった今';
+  if (seconds < 3600) return `${Math.round(seconds / 60)}分前`;
+  if (seconds < 86400) return `${Math.round(seconds / 3600)}時間前`;
+  return `${Math.round(seconds / 86400)}日前`;
+}
+const shortAddress = (address) => (address.length > 20 ? `${address.slice(0, 8)}…${address.slice(-6)}` : address);
+const errorText = (err) => (err?.status === 400 ? 'アドレスが正しくありません' : err?.message || '取得に失敗しました');
+
+function setStatus(el, text, isError = false) {
+  el.textContent = text;
+  el.classList.toggle('error', isError);
+}
+
+// ---------- ウォッチリスト（ラベルの元データ） ----------
+
+const watch = {
+  custom: store.get('custom', []),
+  hidden: store.get('hidden', []),
+  snapshots: store.get('snapshots', {}),
+  changes: store.get('changes', {}),
+  rows: new Map(),
+  loadedAt: 0,
+  loading: false,
+};
+
+const watchlist = () => [
+  ...KNOWN_WHALES.filter((w) => !watch.hidden.includes(w.address)),
+  ...watch.custom.map((w) => ({ ...w, custom: true })),
+];
+const labelOf = (address) => watchlist().find((w) => w.address === address)?.label ?? null;
+
+function addressLink(address) {
+  if (!isValidAddress(address)) return h('span', { class: 'addr muted' }, address);
+  const label = labelOf(address);
+  return h(
+    'span',
+    { class: 'party' },
+    label && h('span', { class: 'label-chip' }, label),
+    h('a', { class: 'addr', href: `#/analyze?address=${address}`, title: `${address} を分析` }, shortAddress(address)),
+  );
+}
+
+// ---------- ヘッダーの価格・ブロック表示 ----------
+
+let priceUsd = null;
+let tip = null;
+
+function renderTicker() {
+  $('#ticker').replaceChildren(
+    ...(priceUsd ? ['BTC ', h('b', {}, usd(priceUsd))] : []),
+    ...(tip ? [' ・ ブロック ', h('b', {}, number(tip.height)), `（${ago(tip.timestamp)}）`] : []),
+  );
+}
+
+async function refreshPrice() {
+  try {
+    priceUsd = (await api('/v1/prices')).USD;
+    renderTicker();
+    scheduleFeedRender();
+  } catch {
+    // 価格が取れなくても BTC 建ての表示は続ける
+  }
+}
+
+// ---------- 大口送金フィード ----------
+
+const KEEP_SATS = 50 * SATS; // しきい値の選択肢の最小値。これ未満は保持しない
+const BLOCKS_PER_LOAD = 6;
+const MAX_BLOCKS = 72;
+const POLL_MS = 30_000;
+
+const feed = {
+  blocks: new Map(), // height -> {height, id, timestamp, txCount, pool, whales}
+  threshold: store.get('threshold', 100),
+  netOnly: store.get('netOnly', true),
+  notify: store.get('notify', false),
+  tipHash: null,
+  busy: false,
+  renderQueued: false,
+};
+
+async function loadBlocks(metas) {
+  for (const meta of metas) {
+    if (feed.blocks.has(meta.height)) continue;
+    const summary = await api(`/v1/block/${meta.id}/summary`);
+    feed.blocks.set(meta.height, {
+      height: meta.height,
+      id: meta.id,
+      timestamp: meta.timestamp,
+      txCount: meta.tx_count,
+      pool: meta.extras?.pool?.name ?? null,
+      whales: pickWhales(summary, KEEP_SATS),
+    });
+    const heights = [...feed.blocks.keys()].sort((a, b) => b - a);
+    for (const stale of heights.slice(MAX_BLOCKS)) feed.blocks.delete(stale);
+    scheduleFeedRender();
+  }
+}
+
+async function pollTip() {
+  if (feed.busy) return;
+  feed.busy = true;
+  try {
+    const hash = await api('/blocks/tip/hash', { text: true });
+    if (hash !== feed.tipHash) {
+      const latest = await api('/v1/blocks');
+      const newest = Math.max(0, ...feed.blocks.keys());
+      const first = feed.blocks.size === 0;
+      const fresh = first ? latest.slice(0, BLOCKS_PER_LOAD) : latest.filter((b) => b.height > newest);
+      tip = latest[0];
+      renderTicker();
+      setStatus($('#whale-status'), first ? '直近のブロックを読み込み中…' : '新しいブロックを読み込み中…');
+      await loadBlocks(fresh);
+      feed.tipHash = hash;
+      if (!first) {
+        announce(fresh);
+        if (currentView === 'watch') refreshWatch();
+      }
+    }
+    setStatus($('#whale-status'), `監視中（${clock(Date.now() / 1000)} 確認）`);
+  } catch (err) {
+    setStatus($('#whale-status'), `${errorText(err)}。30秒後に再試行します`, true);
+  } finally {
+    feed.busy = false;
+    renderTicker();
+  }
+}
+
+async function loadOlder() {
+  const button = $('#load-older');
+  if (!feed.blocks.size) return;
+  button.disabled = true;
+  try {
+    const oldest = Math.min(...feed.blocks.keys());
+    const metas = await api(`/v1/blocks/${oldest - 1}`);
+    await loadBlocks(metas.slice(0, BLOCKS_PER_LOAD));
+  } catch (err) {
+    setStatus($('#whale-status'), errorText(err), true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function announce(metas) {
+  const threshold = feed.threshold * SATS;
+  // 通知は内訳の取得を待たずに出すので、出力合計で判定する
+  const found = metas.flatMap((m) => feed.blocks.get(m.height)?.whales ?? []).filter((tx) => tx.value >= threshold);
+  if (!found.length || !feed.notify || !document.hidden || Notification.permission !== 'granted') return;
+  const largest = found.reduce((a, b) => (a.value > b.value ? a : b));
+  new Notification(`🐋 大口送金 ${found.length} 件`, {
+    body: `最大 ${btc(largest.value)}（ブロック ${number(metas[0].height)}）`,
+    tag: 'whale',
+  });
+}
+
+function loadDetail(tx) {
+  if (tx.detail || tx.pending || tx.failed) return;
+  tx.pending = true;
+  api(`/tx/${tx.txid}`)
+    .then((raw) => {
+      tx.detail = describeTx(raw);
+    })
+    .catch(() => {
+      tx.failed = true;
+    })
+    .finally(() => {
+      tx.pending = false;
+      scheduleFeedRender();
+    });
+}
+
+function scheduleFeedRender() {
+  if (feed.renderQueued) return;
+  feed.renderQueued = true;
+  requestAnimationFrame(() => {
+    feed.renderQueued = false;
+    if (currentView === 'whales') renderFeed();
+  });
+}
+
+/** しきい値以上の候補。netOnly のときは内訳が分かるまで判定できないので pending に分ける。 */
+function selectWhales(block) {
+  const threshold = feed.threshold * SATS;
+  const candidates = block.whales.filter((tx) => tx.value >= threshold);
+  candidates.forEach(loadDetail);
+  if (!feed.netOnly) return { shown: candidates, pending: 0 };
+  return {
+    shown: candidates
+      .filter((tx) => tx.failed || tx.detail?.moved >= threshold)
+      .sort((a, b) => (b.detail?.moved ?? b.value) - (a.detail?.moved ?? a.value)),
+    pending: candidates.filter((tx) => !tx.detail && !tx.failed).length,
+  };
+}
+
+function whaleRow(tx) {
+  const detail = tx.detail;
+  const watched = detail?.addresses.some((address) => labelOf(address));
+  const more = (count, shown) => (count > shown ? h('span', { class: 'muted' }, `ほか ${number(count - shown)} 件`) : null);
+  const flow = detail
+    ? h(
+        'div',
+        { class: 'flow' },
+        detail.from.map(({ address }) => addressLink(address)),
+        more(detail.fromCount, detail.from.length),
+        h('span', { class: 'arrow' }, '→'),
+        detail.to.length
+          ? detail.to.map(({ address, value }) =>
+              h('span', { class: 'party' }, addressLink(address), h('span', { class: 'muted' }, btc(value))),
+            )
+          : h('span', { class: 'muted' }, '送金元と同じアドレス'),
+        more(detail.toCount, detail.to.length),
+      )
+    : h('span', { class: 'muted' }, tx.failed ? '詳細を取得できませんでした' : tx.pending ? '詳細を取得中…' : '—');
+
+  return h(
+    'tr',
+    { class: watched ? 'watched' : null },
+    h('td', { class: 'num' }, h('b', {}, btc(tx.value)), priceUsd && h('span', { class: 'sub' }, usd((tx.value / SATS) * priceUsd))),
+    h('td', { class: 'num' }, detail ? btc(detail.moved) : '—'),
+    h('td', {}, detail ? h('span', { class: 'chip' }, KIND_LABELS[detail.kind]) : ''),
+    h('td', {}, flow),
+    h('td', {}, h('a', { href: `${EXPLORER}/tx/${tx.txid}`, target: '_blank', rel: 'noopener' }, `${tx.txid.slice(0, 8)}…`)),
+  );
+}
+
+function renderFeed() {
+  const blocks = [...feed.blocks.values()].sort((a, b) => b.height - a.height);
+  const selected = new Map(blocks.map((block) => [block.height, selectWhales(block)]));
+  const all = blocks.flatMap((block) => selected.get(block.height).shown);
+  const amount = (tx) => tx.detail?.moved ?? tx.value;
+  const totalMoved = all.reduce((acc, tx) => acc + amount(tx), 0);
+  const largest = all.reduce((a, b) => (a && amount(a) >= amount(b) ? a : b), null);
+
+  const tile = (key, value, sub) =>
+    h('div', { class: 'tile' }, h('div', { class: 'k' }, key), h('div', { class: 'v' }, value), h('div', { class: 's' }, sub ?? ' '));
+  $('#whale-tiles').replaceChildren(
+    tile('BTC 価格', usd(priceUsd)),
+    tile('最新ブロック', tip ? number(tip.height) : '—', tip && ago(tip.timestamp)),
+    tile(`大口送金（直近 ${blocks.length} ブロック）`, `${number(all.length)} 件`, `${feed.netOnly ? '実質移動' : '出力合計'} ${number(feed.threshold)} BTC 以上`),
+    tile('実質移動の合計', btc(totalMoved, 0), priceUsd && usd((totalMoved / SATS) * priceUsd)),
+    tile('最大の送金', largest ? btc(amount(largest), 0) : '—', largest && priceUsd && usd((amount(largest) / SATS) * priceUsd)),
+  );
+
+  $('#whale-feed').replaceChildren(
+    ...blocks.map((block) => {
+      const { shown: whales, pending } = selected.get(block.height);
+      return h(
+        'div',
+        { class: 'block' },
+        h(
+          'div',
+          { class: 'block-head' },
+          h('span', {}, 'ブロック ', h('a', { href: `${EXPLORER}/block/${block.id}`, target: '_blank', rel: 'noopener' }, h('b', {}, number(block.height)))),
+          h('span', {}, `${dateTime(block.timestamp)} UTC（${ago(block.timestamp)}）`),
+          block.pool && h('span', {}, block.pool),
+          h('span', {}, `大口 ${whales.length} 件 / 全 ${number(block.txCount)} 取引${pending ? `（${pending} 件を判定中…）` : ''}`),
+        ),
+        whales.length
+          ? h(
+              'div',
+              { class: 'scroll' },
+              h(
+                'table',
+                {},
+                h(
+                  'thead',
+                  {},
+                  h('tr', {}, h('th', { class: 'num' }, '出力合計'), h('th', { class: 'num' }, '実質移動'), h('th', {}, '種別'), h('th', {}, '送金元 → 送金先'), h('th', {}, 'Tx')),
+                ),
+                h('tbody', {}, whales.map(whaleRow)),
+              ),
+            )
+          : h('div', { class: 'empty' }, pending ? '内訳を確認中…' : 'しきい値以上の送金はありません'),
+      );
+    }),
+  );
+}
+
+function initWhales() {
+  const threshold = $('#threshold');
+  threshold.value = String(feed.threshold);
+  threshold.addEventListener('change', () => {
+    feed.threshold = Number(threshold.value);
+    store.set('threshold', feed.threshold);
+    renderFeed();
+  });
+
+  const netOnly = $('#net-only');
+  netOnly.checked = feed.netOnly;
+  netOnly.addEventListener('change', () => {
+    feed.netOnly = netOnly.checked;
+    store.set('netOnly', feed.netOnly);
+    renderFeed();
+  });
+
+  const notify = $('#notify');
+  const canNotify = 'Notification' in window;
+  notify.disabled = !canNotify;
+  notify.checked = canNotify && feed.notify && Notification.permission === 'granted';
+  notify.addEventListener('change', async () => {
+    if (notify.checked && (await Notification.requestPermission()) !== 'granted') {
+      notify.checked = false;
+      setStatus($('#whale-status'), 'ブラウザの設定で通知が許可されていません', true);
+    }
+    feed.notify = notify.checked;
+    store.set('notify', feed.notify);
+  });
+
+  $('#load-older').addEventListener('click', loadOlder);
+  pollTip();
+  setInterval(pollTip, POLL_MS);
+  refreshPrice();
+  setInterval(refreshPrice, 60_000);
+}
+
+// ---------- ウォッチリスト画面 ----------
+
+async function refreshWatch() {
+  if (watch.loading) return;
+  watch.loading = true;
+  $('#watch-refresh').disabled = true;
+  setStatus($('#watch-status'), '残高を取得中…');
+  let failed = 0;
+  await Promise.all(
+    watchlist().map(async ({ address }) => {
+      try {
+        const info = await api(`/address/${address}`);
+        const balance = info.chain_stats.funded_txo_sum - info.chain_stats.spent_txo_sum;
+        const now = Math.floor(Date.now() / 1000);
+        const previous = watch.snapshots[address];
+        if (previous && previous.balance !== balance) {
+          watch.changes[address] = { delta: balance - previous.balance, at: now };
+        }
+        watch.snapshots[address] = { balance, at: now };
+        watch.rows.set(address, {
+          balance,
+          txCount: info.chain_stats.tx_count,
+          pending: info.mempool_stats.funded_txo_sum - info.mempool_stats.spent_txo_sum,
+          pendingCount: info.mempool_stats.tx_count,
+        });
+      } catch (err) {
+        failed += 1;
+        watch.rows.set(address, { error: errorText(err) });
+      }
+      renderWatch();
+    }),
+  );
+  store.set('snapshots', watch.snapshots);
+  store.set('changes', watch.changes);
+  watch.loadedAt = Date.now();
+  watch.loading = false;
+  $('#watch-refresh').disabled = false;
+  setStatus($('#watch-status'), failed ? `${failed} 件を取得できませんでした` : `${clock(Date.now() / 1000)} 更新`, failed > 0);
+}
+
+function removeFromWatch(entry) {
+  if (entry.custom) {
+    watch.custom = watch.custom.filter((w) => w.address !== entry.address);
+    store.set('custom', watch.custom);
+  } else {
+    watch.hidden.push(entry.address);
+    store.set('hidden', watch.hidden);
+  }
+  renderWatch();
+}
+
+function renderWatch() {
+  const entries = watchlist().sort(
+    (a, b) => (watch.rows.get(b.address)?.balance ?? -1) - (watch.rows.get(a.address)?.balance ?? -1),
+  );
+  const row = (entry) => {
+    const data = watch.rows.get(entry.address);
+    const change = watch.changes[entry.address];
+    return h(
+      'tr',
+      {},
+      h(
+        'td',
+        {},
+        entry.label || h('span', { class: 'muted' }, 'ラベルなし'),
+        h('a', { class: 'addr sub', href: `${EXPLORER}/address/${entry.address}`, target: '_blank', rel: 'noopener', title: entry.address }, shortAddress(entry.address)),
+      ),
+      h(
+        'td',
+        { class: 'num' },
+        data?.error ? h('span', { class: 'neg' }, data.error) : data ? h('b', {}, btc(data.balance)) : '…',
+        data?.balance != null && priceUsd && h('span', { class: 'sub' }, usd((data.balance / SATS) * priceUsd)),
+      ),
+      h('td', { class: 'num' }, data?.txCount != null ? number(data.txCount) : ''),
+      h(
+        'td',
+        {},
+        data?.pendingCount
+          ? h('span', { class: data.pending < 0 ? 'neg' : 'pos' }, `未確定 ${signedBtc(data.pending)}（${data.pendingCount} 件）`)
+          : null,
+        change
+          ? h('span', { class: change.delta < 0 ? 'neg' : 'pos' }, signedBtc(change.delta), h('span', { class: 'sub' }, `${ago(change.at)}に検知`))
+          : !data?.pendingCount && h('span', { class: 'muted' }, '変化なし'),
+      ),
+      h(
+        'td',
+        {},
+        h('a', { href: `#/analyze?address=${entry.address}` }, '分析'),
+        ' ',
+        h('button', { type: 'button', class: 'small', onclick: () => removeFromWatch(entry) }, '外す'),
+      ),
+    );
+  };
+  $('#watch-table').replaceChildren(
+    h('thead', {}, h('tr', {}, h('th', {}, 'ラベル / アドレス'), h('th', { class: 'num' }, '残高'), h('th', { class: 'num' }, '取引数'), h('th', {}, '前回確認からの変化'), h('th', {}, ''))),
+    h('tbody', {}, entries.map(row)),
+  );
+}
+
+function initWatch() {
+  $('#watch-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const address = $('#watch-address').value.trim();
+    const label = $('#watch-label').value.trim();
+    if (!isValidAddress(address)) return setStatus($('#watch-status'), 'アドレスの形式が正しくありません', true);
+    if (watchlist().some((w) => w.address === address)) return setStatus($('#watch-status'), 'すでに登録されています', true);
+    watch.custom.push({ address, label });
+    store.set('custom', watch.custom);
+    event.target.reset();
+    renderWatch();
+    refreshWatch();
+  });
+  $('#watch-refresh').addEventListener('click', refreshWatch);
+  $('#watch-reset').addEventListener('click', () => {
+    watch.hidden = [];
+    store.set('hidden', watch.hidden);
+    renderWatch();
+    refreshWatch();
+  });
+}
+
+// ---------- アドレス分析画面 ----------
+
+const analysis = { key: null, controller: null, dispose: [] };
+
+const dayStart = (value) => (value ? Date.parse(`${value}T00:00:00Z`) / 1000 : null);
+
+async function runAnalysis({ address, start, end, max }) {
+  analysis.controller?.abort();
+  const controller = new AbortController();
+  analysis.controller = controller;
+  const { signal } = controller;
+  const status = $('#an-status');
+  const button = $('#analyze-form button[type="submit"]');
+
+  if (!isValidAddress(address)) return setStatus(status, 'アドレスの形式が正しくありません', true);
+  const startTs = dayStart(start);
+  const endTs = end ? dayStart(end) + 86399 : Math.floor(Date.now() / 1000);
+  if (startTs != null && startTs > endTs) return setStatus(status, '開始日は終了日より前にしてください', true);
+
+  button.disabled = true;
+  $('#an-result').replaceChildren();
+  setStatus(status, '取引履歴を取得中…');
+  try {
+    const [info, fetched, priceIndex] = await Promise.all([
+      api(`/address/${address}`, { signal }),
+      fetchAddressTxs(address, {
+        maxTxs: max,
+        startTs,
+        signal,
+        onProgress: (count) => setStatus(status, `取引履歴を取得中… ${number(count)} 件`),
+      }),
+      getPriceIndex(),
+    ]);
+    const result = analyze({ address, info, txs: fetched.txs, priceIndex, startTs, endTs });
+    renderAnalysis(result, fetched.truncated);
+    setStatus(status, '');
+  } catch (err) {
+    if (!signal.aborted) setStatus(status, errorText(err), true);
+  } finally {
+    if (analysis.controller === controller) button.disabled = false;
+  }
+}
+
+function download(filename, type, text) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  h('a', { href: url, download: filename }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function eventRows(result) {
+  return [
+    ...result.receive_events.map((ev) => ({ ...ev, type: 'receive' })),
+    ...result.spend_events.map((ev) => ({ ...ev, type: 'spend' })),
+  ].sort((a, b) => b.timestamp - a.timestamp);
+}
+
+function exportCsv(result) {
+  const header = ['type', 'datetime_utc', 'txid', 'amount_btc', 'btc_price_usd', 'receive_price_usd', 'realized_gain_ratio', 'realized_pnl_usd', 'behavior'];
+  const lines = eventRows(result).map((ev) =>
+    [
+      ev.type,
+      new Date(ev.timestamp * 1000).toISOString(),
+      ev.txid,
+      ev.amount_btc,
+      ev.btc_price_usd ?? '',
+      ev.receive_price_usd ?? '',
+      ev.realized_gain_ratio ?? '',
+      ev.realized_pnl_fiat ?? '',
+      ev.behavior,
+    ].join(','),
+  );
+  download(`${result.address}_events.csv`, 'text/csv', [header.join(','), ...lines].join('\n'));
+}
+
+function exportJson(result) {
+  const { prices, balance, ...rest } = result;
+  download(`${result.address}_analysis.json`, 'application/json', JSON.stringify(rest, null, 2));
+}
+
+function renderAnalysis(result, truncated) {
+  analysis.dispose.forEach((dispose) => dispose());
+  analysis.dispose = [];
+
+  const { stats, metrics, score_breakdown: score } = result;
+  const label = labelOf(result.address);
+  const kv = (key, value) => h('div', { class: 'kv' }, h('span', {}, key), h('span', {}, value));
+  const bar = (name, value, weight, penalty = false) => [
+    h('span', {}, name),
+    h('div', { class: 'bar-track' }, h('div', { class: `bar-fill${penalty ? ' penalty' : ''}`, style: `width:${(value / (Math.abs(weight) * 100)) * 100}%` })),
+    h('span', { class: 'val' }, `${penalty && value > 0 ? '−' : ''}${number(value, 1)} / ${number(Math.abs(weight) * 100, 0)}`),
+  ];
+
+  const priceChart = h('div', { class: 'chart' });
+  const balanceChart = h('div', { class: 'chart' });
+  const marker = (ev, kind) => ({
+    ts: ev.timestamp,
+    value: ev.btc_price_usd,
+    kind,
+    weight: ev.amount_btc,
+    text: `${kind === 'in' ? '受取' : '支出'} ${number(ev.amount_btc, 4)} BTC @ ${usd(ev.btc_price_usd)}`,
+  });
+  const markers = [
+    ...result.receive_events.filter((ev) => ev.btc_price_usd).map((ev) => marker(ev, 'in')),
+    ...result.spend_events.filter((ev) => ev.btc_price_usd).map((ev) => marker(ev, 'out')),
+  ];
+
+  const rows = eventRows(result);
+  const PAGE = 100;
+  let shown = 0;
+  const tbody = h('tbody');
+  const moreButton = h('button', { type: 'button', onclick: () => appendRows() }, 'さらに表示');
+  function appendRows() {
+    tbody.append(
+      ...rows.slice(shown, shown + PAGE).map((ev) =>
+        h(
+          'tr',
+          {},
+          h('td', {}, dateTime(ev.timestamp)),
+          h('td', {}, ev.type === 'receive' ? '▲ 受取' : '▼ 支出'),
+          h('td', { class: 'num' }, number(ev.amount_btc, 4)),
+          h('td', { class: 'num' }, usd(ev.btc_price_usd)),
+          h('td', { class: 'num' }, ev.type === 'spend' ? usd(ev.receive_price_usd) : ''),
+          h('td', { class: 'num' }, ev.realized_gain_ratio != null ? `${number(ev.realized_gain_ratio, 2)}x` : ''),
+          h('td', {}, BEHAVIOR_LABELS[ev.behavior]),
+          h('td', {}, h('a', { href: `${EXPLORER}/tx/${ev.txid}`, target: '_blank', rel: 'noopener' }, `${ev.txid.slice(0, 8)}…`)),
+        ),
+      ),
+    );
+    shown = Math.min(shown + PAGE, rows.length);
+    moreButton.hidden = shown >= rows.length;
+    moreButton.textContent = `さらに表示（残り ${number(rows.length - shown)} 件）`;
+  }
+  appendRows();
+
+  $('#an-result').replaceChildren(
+    truncated &&
+      h(
+        'div',
+        { class: 'warn' },
+        `このアドレスの取引は全 ${number(stats.tx_count)} 件ありますが、新しい順に ${number(stats.analyzed_tx_count)} 件だけを分析しています。`,
+        'それより前に受け取ったコインの支出は取得単価が分からないため、損益の判定から外れます。',
+      ),
+    h(
+      'div',
+      { class: 'panel' },
+      h(
+        'h2',
+        {},
+        label ? `${label} ` : '',
+        h('a', { class: 'addr', href: `${EXPLORER}/address/${result.address}`, target: '_blank', rel: 'noopener' }, result.address),
+        h('small', {}, `${formatDate(result.start_ts)} 〜 ${formatDate(result.end_ts)}`),
+      ),
+      h(
+        'div',
+        { class: 'score-head' },
+        h('div', {}, h('div', { class: 'muted' }, 'Smartness Score'), h('div', { class: 'score-num' }, number(score.total, 1), h('small', {}, ' / 100'))),
+        h('p', { class: 'score-verdict' }, result.verdict),
+      ),
+      h(
+        'div',
+        { class: 'bars' },
+        bar('利確らしい支出', score.take_profit_component, WEIGHTS.take_profit_ratio),
+        bar('安値圏での受取', score.dip_buy_component, WEIGHTS.dip_buy_ratio),
+        bar('高値圏での流出', score.high_dist_component, WEIGHTS.high_price_distribution_ratio),
+        bar('再蓄積', score.re_accumulation_component, WEIGHTS.re_accumulation_ratio),
+        bar('保有効率', score.holding_efficiency_component, WEIGHTS.holding_efficiency),
+        bar('損切りペナルティ', score.stop_loss_penalty, WEIGHTS.stop_loss_penalty, true),
+      ),
+    ),
+    h(
+      'div',
+      { class: 'panel grid-2' },
+      h(
+        'div',
+        {},
+        kv('現在残高', `${btc(stats.current_balance_btc * SATS, 4)}${priceUsd ? `（${usd(stats.current_balance_btc * priceUsd)}）` : ''}`),
+        kv('累計受取', btc(stats.total_received_btc * SATS, 4)),
+        kv('累計支出', btc(stats.total_spent_btc * SATS, 4)),
+        kv('取引数（全期間 / 分析対象）', `${number(stats.tx_count)} / ${number(stats.analyzed_tx_count)}`),
+        kv('受取 / 支出イベント', `${number(stats.receive_count)} / ${number(stats.spend_count)}`),
+        kv('取得範囲の最初 / 最後の取引', stats.first_seen ? `${formatDate(stats.first_seen)} / ${formatDate(stats.last_seen)}` : '—'),
+      ),
+      h(
+        'div',
+        {},
+        kv('利確らしい支出の比率', pct(metrics.take_profit_ratio)),
+        kv('損切りらしい支出の比率', pct(metrics.stop_loss_ratio)),
+        kv('安値圏での受取の比率', pct(metrics.dip_buy_ratio)),
+        kv('高値圏での流出の比率', pct(metrics.high_price_distribution_ratio)),
+        kv('再蓄積の比率', pct(metrics.re_accumulation_ratio)),
+        kv('安値圏 / 高値圏の境界', result.price_low_threshold != null ? `${usd(result.price_low_threshold)} / ${usd(result.price_high_threshold)}` : '—'),
+      ),
+    ),
+    h(
+      'div',
+      { class: 'panel' },
+      h('h2', {}, 'BTC 価格と入出金'),
+      h(
+        'div',
+        { class: 'legend' },
+        h('span', {}, h('i', { class: 'line', style: 'background:var(--text-2)' }), 'BTC 価格（USD）'),
+        h('span', {}, h('i', { class: 'tri-in' }), '受取'),
+        h('span', {}, h('i', { class: 'tri-out' }), '支出'),
+        h('span', {}, '印の大きさ = 数量'),
+      ),
+      priceChart,
+    ),
+    h('div', { class: 'panel' }, h('h2', {}, '残高の推移', h('small', {}, '取得できた取引の範囲')), balanceChart),
+    h(
+      'div',
+      { class: 'panel' },
+      h(
+        'h2',
+        {},
+        `入出金イベント（${number(rows.length)} 件）`,
+        h('small', {}, h('button', { type: 'button', class: 'small', onclick: () => exportCsv(result) }, 'CSV'), ' ', h('button', { type: 'button', class: 'small', onclick: () => exportJson(result) }, 'JSON')),
+      ),
+      rows.length
+        ? h(
+            'div',
+            { class: 'scroll' },
+            h(
+              'table',
+              {},
+              h(
+                'thead',
+                {},
+                h('tr', {}, h('th', {}, '日時 (UTC)'), h('th', {}, '種別'), h('th', { class: 'num' }, '数量 BTC'), h('th', { class: 'num' }, '当時の価格'), h('th', { class: 'num' }, '取得時の価格'), h('th', { class: 'num' }, '倍率'), h('th', {}, '分類'), h('th', {}, 'Tx')),
+              ),
+              tbody,
+            ),
+          )
+        : h('p', { class: 'muted' }, 'この期間に確定済みの入出金はありません。'),
+      h('div', { class: 'center' }, moreButton),
+    ),
+  );
+
+  // 要素が画面に入って幅が決まってから描く
+  analysis.dispose.push(
+    renderChart(priceChart, {
+      series: result.prices,
+      seriesName: 'BTC 価格',
+      color: 'var(--text-2)',
+      format: usd,
+      markers,
+    }),
+    renderChart(balanceChart, {
+      series: [...result.balance, [Math.max(result.end_ts, result.balance.at(-1)?.[0] ?? 0), stats.current_balance_btc]],
+      seriesName: '残高',
+      color: 'var(--accent)',
+      step: true,
+      format: (v) => `${number(v, v < 100 ? 2 : 0)} BTC`,
+    }),
+  );
+}
+
+function initAnalyze() {
+  $('#analyze-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const params = new URLSearchParams({ address: $('#an-address').value.trim() });
+    if ($('#an-start').value) params.set('start', $('#an-start').value);
+    if ($('#an-end').value) params.set('end', $('#an-end').value);
+    params.set('max', $('#an-max').value);
+    const hash = `#/analyze?${params}`;
+    if (location.hash === hash) {
+      analysis.key = null;
+      route();
+    } else {
+      location.hash = hash;
+    }
+  });
+}
+
+// ---------- ルーティング ----------
+
+let currentView = null;
+
+function route() {
+  const [path, query = ''] = location.hash.slice(1).split('?');
+  const params = new URLSearchParams(query);
+  currentView = { '/watch': 'watch', '/analyze': 'analyze' }[path] ?? 'whales';
+
+  for (const view of ['whales', 'watch', 'analyze']) $(`#view-${view}`).hidden = view !== currentView;
+  for (const link of document.querySelectorAll('.tabs a')) {
+    if (link.dataset.view === currentView) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+
+  if (currentView === 'whales') renderFeed();
+  if (currentView === 'watch') {
+    renderWatch();
+    if (Date.now() - watch.loadedAt > 60_000) refreshWatch();
+  }
+  if (currentView === 'analyze' && params.get('address')) {
+    const request = {
+      address: params.get('address').trim(),
+      start: params.get('start') ?? '',
+      end: params.get('end') ?? '',
+      max: Math.min(Number(params.get('max')) || 1000, 5000),
+    };
+    $('#an-address').value = request.address;
+    $('#an-start').value = request.start;
+    $('#an-end').value = request.end;
+    $('#an-max').value = String(request.max);
+    const key = JSON.stringify(request);
+    if (key !== analysis.key) {
+      analysis.key = key;
+      runAnalysis(request);
+    }
+  }
+}
+
+initWhales();
+initWatch();
+initAnalyze();
+window.addEventListener('hashchange', route);
+route();
